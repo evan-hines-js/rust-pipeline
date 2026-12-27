@@ -1,30 +1,30 @@
 # The Rust pipeline
 
-A reusable GitHub Actions workflow that builds, checks, scans, signs and deploys a Rust product on Brokkr, a self-hosted CI server that runs GitHub Actions workflows.
+A reusable GitHub Actions workflow for Rust projects. It tests, scans, signs and deploys your project, and runs on [Brokkr](https://github.com/evan-hines-js/brokkr), a self-hosted CI server.
 
 | Job | What it does |
 | --- | --- |
-| `workflows` | zizmor over your workflows, under one policy |
-| `deny` | cargo-deny with your `.github/deny.toml` |
-| `check` | Your Dockerfile's `check` stage, or each stage you list in `check-targets`, side by side and named by its stage. What a stage writes to `/report` is kept as the artifact `report-<stage>`, also when it fails |
-| `console` | Your browser tests, if you name a script |
-| `scan` | Trivy over the source. A critical advisory stops the build |
-| `image` | Builds the image, scans it, pushes it by digest, and signs its SLSA provenance |
-| `deploy` | Waits for a reviewer, verifies the provenance, and records the image in a deployment repository, with your chart if you name one |
+| `workflows` | Checks your workflows for security problems with zizmor |
+| `deny` | Checks your dependencies with cargo-deny, using your `.github/deny.toml` |
+| `check` | Runs your tests: the `check` stage of your Dockerfile, or each stage you list in `check-targets`, in parallel. Anything a stage writes to `/report` is saved as an artifact, even if it fails |
+| `console` | Runs your browser tests, if you have any |
+| `scan` | Scans your source with Trivy. A critical vulnerability fails the build |
+| `image` | Builds, scans and pushes your container image, then signs it with SLSA provenance |
+| `deploy` | Waits for approval, verifies the signature, then updates the image in your deployment repository, along with your Helm chart if you want |
 
-A pull request stops after the image is built and scanned.
+Pull requests stop after the image is built and scanned. Nothing is pushed or deployed.
 
-## Use it
+## Getting started
 
-1. Publish it to your action source, as the repository `PIPELINES/rust`:
+1. Publish the pipeline to the Git server Brokkr loads actions from. The repository has to be called `PIPELINES/rust`:
 
    ```sh
    python3 -B rust_pipeline.py write /tmp/rust-pipeline
    git -C /tmp/rust-pipeline push --tags https://git.example.com/scm/pipelines/rust.git main
    ```
 
-   Each version is a commit named by its content, so the same source always gives the same commit. The workflow's actions refer to `PIPELINES/rust`; the repository needs that name.
-2. Call it, pinned to the reference `python3 -B rust_pipeline.py pin` prints:
+   Publishing the same source always produces the same commit.
+2. Call it from your workflow. `python3 -B rust_pipeline.py pin` prints the exact reference to use:
 
    ```yaml
    jobs:
@@ -40,38 +40,43 @@ A pull request stops after the image is built and scanned.
          workflow: .github/workflows/release.yml
    ```
 
-`.github/workflows/rust.yml` describes every input.
+See `.github/workflows/rust.yml` for all the inputs.
 
-### Deploy your chart with your image
+### Deploying a Helm chart
 
-If your Helm chart lives beside your code, name its directory in `chart`. A deploy then puts that directory, as it was in the commit you built, at the same path in the deployment repository. The chart and the image land in one commit. Files you deleted from the chart are deleted there too.
+If your Helm chart lives in the same repository as your code, set `chart` to its directory. Each deploy copies that directory to the same path in your deployment repository, in the same commit as the new image. Files you've deleted from the chart are deleted there too.
 
-Keep `DEPLOYMENT_FILE`, which names the image, outside that directory.
+`DEPLOYMENT_FILE`, the file that names the image, has to be outside the chart's directory.
 
-## What it needs
+## Requirements
 
-- Runners labelled `brokkr-build`, with rootless Buildah. The `console` job runs on `browser`.
-- The variables `REGISTRY`, `BROKKR_ORIGIN` and `BROKKR_ORG`. To deploy, also `DEPLOYMENT_REPOSITORY` and `DEPLOYMENT_FILE`, with the secret `DEPLOYMENT_TOKEN`.
-- To roll a Deployment, `KUBE_SERVER`, `KUBE_CA` and `KUBE_NAMESPACE`, with the secret `KUBE_TOKEN`.
-- Your action source must also hold the actions the pipeline uses, such as `actions/checkout` and `sigstore/cosign-installer`.
+- Runners labeled `brokkr-build`, with rootless Buildah. Browser tests run on runners labeled `browser`.
+- The variables `REGISTRY`, `BROKKR_ORIGIN` and `BROKKR_ORG`.
+- To deploy: the variables `DEPLOYMENT_REPOSITORY` and `DEPLOYMENT_FILE`, and the secret `DEPLOYMENT_TOKEN`.
+- To update a running Kubernetes Deployment directly (`rollout`): the variables `KUBE_SERVER`, `KUBE_CA` and `KUBE_NAMESPACE`, and the secret `KUBE_TOKEN`.
+- The third-party actions the pipeline uses, such as `actions/checkout` and `sigstore/cosign-installer`, available from the same Git server.
 
-## The scripts
+## Scripts
 
-`scripts/` holds what the actions run. `rust_pipeline.py` copies each script beside its action when it publishes.
+The actions run the scripts in `scripts/`. Publishing copies each one next to the action that uses it.
 
 | Script | What it does |
 | --- | --- |
-| `predicate.py` | Writes the SLSA provenance predicate from the job's ID token |
-| `sigstore.py` | Signs an image, and verifies an image's or a file's provenance |
-| `attach.sh` | Attaches a Sigstore bundle to an image in its registry |
-| `deploy.sh` | Sets the image in one file of the deployment repository, and replaces your chart there with the one you built |
+| `predicate.py` | Writes the SLSA provenance from the job's ID token |
+| `sigstore.py` | Signs images, and verifies the provenance of images and files |
+| `attach.sh` | Attaches a signature bundle to an image in the registry |
+| `deploy.sh` | Updates the image, and your chart, in the deployment repository |
 
-You can run `sigstore.py verify` on its own to check an image before you deploy it.
+You can also run `sigstore.py verify` yourself to check an image before you deploy it.
 
-## Tests
+## Development
+
+You need Python 3.9 or later and Git. The tests don't need a network connection.
 
 ```sh
 make test
 ```
 
-They need Python 3.9 or newer and git, and no network.
+## License
+
+[Apache 2.0](LICENSE)
