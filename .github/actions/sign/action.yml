@@ -1,0 +1,28 @@
+name: Sign the image
+description: >
+  Sign `image` keyless with stock cosign, as a GitHub Enterprise Server user
+  runs cosign against a private Sigstore: a signing config naming the
+  Brokkr's Fulcio, Rekor and timestamp authority under its host, the job's
+  ID token for the certificate, and the Brokkr's trusted root to check what
+  came back, all by the Brokkr's one signer (sigstore.py, published beside
+  this file). The signature, certificate, Rekor entry and timestamp go to
+  the registry as a Sigstore bundle referring to the image, which admission
+  controllers check. The job needs `permissions: id-token: write`.
+inputs:
+  image:
+    description: The image, by digest (REPOSITORY@sha256:HEX)
+    required: true
+  origin:
+    description: The Brokkr whose Sigstore instance signs (vars.BROKKR_ORIGIN)
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      with:
+        cosign-release: v3.1.7
+    - shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        ORIGIN: ${{ inputs.origin }}
+      run: python3 -B "${{ github.action_path }}/sigstore.py" sign --origin "$ORIGIN" "$IMAGE"

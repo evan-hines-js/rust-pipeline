@@ -1,0 +1,33 @@
+name: Deploy by record
+description: >
+  Record an artifact, by digest, in the deployment repository: set one YAML
+  line of one file to it, commit, push (scripts/deploy.sh,
+  copied in when the pipeline is published).
+  Whatever applies that repository (Argo CD) never chooses a version itself.
+inputs:
+  image:
+    description: The artifact, by digest
+    required: true
+  environment:
+    description: The protected environment that approved it
+    required: true
+  repository:
+    description: The deployment repository's HTTPS clone URL
+    required: true
+  file:
+    description: The YAML file in it
+    required: true
+  token:
+    description: A token that may push to the deployment repository
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        ENVIRONMENT: ${{ inputs.environment }}
+        DEPLOYMENT_REPOSITORY: ${{ inputs.repository }}
+        DEPLOYMENT_FILE: ${{ inputs.file }}
+        DEPLOYMENT_TOKEN: ${{ inputs.token }}
+      run: bash "${{ github.action_path }}/deploy.sh"

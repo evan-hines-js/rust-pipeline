@@ -1,0 +1,11 @@
+# The one policy zizmor holds every workflow that runs the Rust pipeline to.
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        # Brokkr serves these itself, from bundles in its own release, by
+        # major only: a commit pin is never a bundle (its runners' action store).
+        actions/upload-artifact: ref-pin
+        actions/download-artifact: ref-pin
+        # Every other action and called workflow, by commit.
+        "*": hash-pin

@@ -1,0 +1,17 @@
+name: Lint workflows
+description: >
+  zizmor, offline, over the workflows and actions at `paths`, under the one
+  policy every caller of the Rust pipeline is held to (zizmor.yml): a medium
+  or worse finding fails the job. The tools action installs zizmor first.
+inputs:
+  paths:
+    description: Workflow files or directories, separated by spaces
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        PATHS: ${{ inputs.paths }}
+        POLICY: ${{ github.action_path }}/zizmor.yml
+      run: zizmor --offline --min-severity medium --config "$POLICY" $PATHS

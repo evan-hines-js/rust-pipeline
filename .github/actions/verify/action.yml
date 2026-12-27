@@ -1,0 +1,44 @@
+name: Verify provenance
+description: >
+  Refuse to go on unless `image` carries SLSA v1 provenance, as a Sigstore
+  bundle referring to it in its registry, that verifies under the Brokkr's
+  trusted root and was signed by a job of `signer` (the reusable workflow
+  that built it, at a full ref or commit) under the organization's token
+  issuer, and whose predicate says this repository's run of `workflow` on
+  this ref asked for it, about this digest. The Brokkr's one verifier
+  (sigstore.py, published beside this file) runs stock cosign on the
+  signature, the certificate identity and the signed timestamp (provenance
+  is not logged), then reads the predicate cosign verified.
+inputs:
+  image:
+    description: The artifact, by digest (REPOSITORY@sha256:HEX)
+    required: true
+  signer:
+    description: The reusable workflow that built it, OWNER/REPO/.github/workflows/FILE, with no ref
+    required: true
+  workflow:
+    description: The calling workflow's file, as the predicate names it
+    required: true
+  origin:
+    description: The Brokkr whose Fulcio signed it (vars.BROKKR_ORIGIN)
+    required: true
+  organization:
+    description: The Brokkr organization whose job signed it (vars.BROKKR_ORG)
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      with:
+        cosign-release: v3.1.7
+    - shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        SIGNER: ${{ inputs.signer }}
+        WORKFLOW: ${{ inputs.workflow }}
+        ORIGIN: ${{ inputs.origin }}
+        ORGANIZATION: ${{ inputs.organization }}
+      run: |
+        python3 -B "${{ github.action_path }}/sigstore.py" verify --origin "$ORIGIN" \
+          --organization "$ORGANIZATION" --signer "$SIGNER" --repository "$GITHUB_REPOSITORY" \
+          --workflow "$WORKFLOW" --ref "$GITHUB_REF" "$IMAGE"

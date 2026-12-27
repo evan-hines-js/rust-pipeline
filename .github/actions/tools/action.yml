@@ -1,0 +1,17 @@
+name: Rust pipeline tools
+description: >
+  Install the named tools, each fetched once per runner and checked against
+  its pinned digest before it runs (tools.sh): kubectl, trivy, zizmor,
+  cargo-deny, rustup.
+inputs:
+  tools:
+    description: The tools, separated by spaces
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        TOOLS: ${{ inputs.tools }}
+      # Word splitting is the point: one argument per tool, each checked by tools.sh.
+      run: bash "${{ github.action_path }}/tools.sh" $TOOLS

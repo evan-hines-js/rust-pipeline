@@ -1,0 +1,56 @@
+name: Sign provenance
+description: >
+  Sign SLSA v1 build provenance for what this job built, as GitHub's own
+  attest-build-provenance does: predicate.py (scripts/predicate.py,
+  copied in when the pipeline is published)
+  writes the predicate from the job's ID token, and stock actions/attest
+  signs it with the server's Fulcio and timestamp authority and stores the
+  bundle with the repository's attestations. An image's bundle is also
+  attached to it in its registry as a referrer (attach.sh); a file's is the
+  `bundle-path` output, to publish beside it. Any repository may use it.
+  The job needs
+  `permissions: id-token: write, attestations: write`.
+inputs:
+  subject-name:
+    description: An image's repository, without a tag (REGISTRY/NAME); empty for files
+    default: ""
+  subject-digest:
+    description: The image's digest (sha256:HEX); empty for files
+    default: ""
+  subject-path:
+    description: The files signed, as actions/attest reads them; empty for an image
+    default: ""
+outputs:
+  bundle-path:
+    description: The signed bundle, a file to publish beside the subject
+    value: ${{ steps.attest.outputs.bundle-path }}
+runs:
+  using: composite
+  steps:
+    - name: The predicate
+      shell: bash
+      env:
+        PREDICATE: ${{ github.action_path }}/predicate.py
+      run: |
+        python3 -B "$PREDICATE" "$RUNNER_TEMP/predicate.json"
+    - name: Sign it
+      id: attest
+      uses: actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d # v4.2.1
+      with:
+        subject-name: ${{ inputs.subject-name }}
+        subject-digest: ${{ inputs.subject-digest }}
+        subject-path: ${{ inputs.subject-path }}
+        predicate-type: https://slsa.dev/provenance/v1
+        predicate-path: ${{ runner.temp }}/predicate.json
+        # GitHub's artifact metadata records: Brokkr keeps none.
+        create-storage-record: false
+    - if: inputs.subject-digest != ''
+      uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2.0.5
+    - name: Attach it to the image
+      if: inputs.subject-digest != ''
+      shell: bash
+      env:
+        ATTACH: ${{ github.action_path }}/attach.sh
+        IMAGE: ${{ inputs.subject-name }}@${{ inputs.subject-digest }}
+        BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+      run: bash "$ATTACH" "$IMAGE" "$BUNDLE"

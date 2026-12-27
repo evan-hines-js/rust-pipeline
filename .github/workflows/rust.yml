@@ -1,0 +1,384 @@
+# The Rust pipeline: one hardened build that any Rust product on Brokkr may
+# call, on every push, pull request and dispatch:
+#
+#   lint     zizmor over the caller's workflows, under one policy
+#            (actions/lint/zizmor.yml): every action pinned by commit
+#   deny     cargo-deny over the Cargo workspace with its .github/deny.toml:
+#            RustSec advisories, licenses, banned crates, and sources
+#   check    the product's own suite: its Dockerfile's `check` stage, or each
+#            stage it lists, every one in its own runner beside the others
+#   console  the product's browser tests on the `browser` pool, if it has them
+#   scan     Trivy over the source's dependencies, secrets and configuration;
+#            a critical advisory stops the build
+#   image    the image, built to an archive and scanned by Trivy before
+#            anything leaves the runner (a critical advisory stops it), its
+#            SBOM kept; on a pull request it stops there. Otherwise it is
+#            pushed by digest and its SLSA provenance signed in the job, as
+#            GitHub's attest-build-provenance signs it (actions/provenance):
+#            the bundle is kept with the repository's attestations and
+#            pushed to the registry beside the image; then the image is
+#            signed with stock cosign through the Brokkr's Fulcio, Rekor and
+#            timestamp authority (actions/sign), for admission controllers;
+#            last, the artifact `image` names it ({"image": REPOSITORY@DIGEST})
+#   deploy   only where the caller names a protected environment, and never
+#            for a pull request: waits there for a reviewer, verifies the
+#            image's provenance with stock cosign (actions/verify): signed by
+#            this pipeline's workflow under the organization's token issuer,
+#            for this repository's run of the caller's workflow on this ref;
+#            records the image in the deployment repository and, if asked,
+#            rolls a Deployment onto it
+#
+# Every job builds with rootless Buildah in its own ephemeral runner, with no
+# daemon and nothing shared between jobs or runs. Every job reads the
+# repository and nothing more, but the image job, which may also sign (its
+# caller grants it `id-token: write` and `attestations: write`); secrets
+# reach the deploy job alone. The
+# pipeline is published through Brokkr's action source as PIPELINES/rust
+# (rust_pipeline.py), each version a commit named by its content, so a
+# caller pins it, and its actions, by commit. Its actions are referenced
+# below at the commit 0…0, which publication replaces with theirs.
+name: Rust pipeline
+on:
+  workflow_call:
+    inputs:
+      dockerfile:
+        description: The product's Dockerfile, relative to the checkout
+        type: string
+        required: true
+      context:
+        description: The build context, relative to the checkout
+        type: string
+        default: .
+      cargo-workspace:
+        description: The Cargo workspace cargo-deny reads, with its .github/deny.toml, relative to the checkout
+        type: string
+        default: .
+      prepare:
+        description: >
+          A script in the caller's repository, run before every build, which
+          assembles the context and workspace (for example, fetches a
+          tree the product builds against); it reads the job's token as REPOSITORY_TOKEN
+        type: string
+        default: ""
+      check-targets:
+        description: The Dockerfile stages that together run the whole suite, a JSON list; each is a job of its own
+        type: string
+        default: '["check"]'
+      image-target:
+        description: The Dockerfile stage of the image; its last stage when empty
+        type: string
+        default: ""
+      build-args:
+        description: The image build's arguments, NAME=VALUE, one per line
+        type: string
+        default: ""
+      image:
+        description: The image's repository under vars.REGISTRY, such as team/product
+        type: string
+        required: true
+      workflow:
+        description: The calling workflow's file, which the image's provenance must name
+        type: string
+        required: true
+      console:
+        description: A script in the caller's repository running its browser tests; none when empty
+        type: string
+        default: ""
+      lint:
+        description: The workflows zizmor reads, separated by spaces
+        type: string
+        default: .github/workflows
+      scan-skip-dirs:
+        description: Directories Trivy's source scan leaves out (fixtures), separated by commas
+        type: string
+        default: ""
+      environment:
+        description: The protected environment the deploy job waits in; no deploy when empty
+        type: string
+        default: ""
+      rollout:
+        description: A Deployment (and its container, of the same name) to roll onto the image; none when empty
+        type: string
+        default: ""
+    secrets:
+      DEPLOYMENT_TOKEN:
+        description: Pushes to the deployment repository (the environment's secret)
+        required: false
+      KUBE_TOKEN:
+        description: Rolls the Deployment (the environment's secret)
+        required: false
+    outputs:
+      image:
+        description: The image pushed, by digest; empty for a pull request
+        value: ${{ jobs.image.outputs.image }}
+
+permissions:
+  contents: read
+
+# Rootless in a pod: a chroot for each RUN, no user namespace of its own.
+env:
+  BUILDAH_ISOLATION: chroot
+
+jobs:
+  lint:
+    runs-on: brokkr-build
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: PIPELINES/rust/.github/actions/tools@0000000000000000000000000000000000000000 # this pipeline's actions
+        with:
+          tools: zizmor
+      - uses: PIPELINES/rust/.github/actions/lint@0000000000000000000000000000000000000000 # this pipeline's actions
+        with:
+          paths: ${{ inputs.lint }}
+
+  deny:
+    runs-on: brokkr-build
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Assemble the context
+        if: inputs.prepare != ''
+        env:
+          PREPARE: ${{ inputs.prepare }}
+          # This job's own read-only token, to this step alone: a script that
+          # fetches from the repository presents it (no checkout keeps one).
+          REPOSITORY_TOKEN: ${{ github.token }}
+        run: bash -- "$PREPARE"
+      - uses: PIPELINES/rust/.github/actions/tools@0000000000000000000000000000000000000000 # this pipeline's actions
+        with:
+          tools: rustup cargo-deny
+      - name: Advisories, licenses, bans and sources
+        working-directory: ${{ inputs.cargo-workspace }}
+        # .github/deny.toml is the product's, committed: what it allows is
+        # reviewed like code. --locked: the graph checked is Cargo.lock's.
+        run: |
+          test -f .github/deny.toml || { echo "the workspace has no .github/deny.toml" >&2; exit 1; }
+          cargo deny --locked --config .github/deny.toml check advisories licenses bans sources
+
+  check:
+    runs-on: brokkr-build
+    # A fresh runner builds everything cold and runs the whole suite: past an
+    # hour on four CPUs for a large workspace.
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(inputs.check-targets) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Assemble the context
+        if: inputs.prepare != ''
+        env:
+          PREPARE: ${{ inputs.prepare }}
+          # This job's own read-only token, to this step alone: a script that
+          # fetches from the repository presents it (no checkout keeps one).
+          REPOSITORY_TOKEN: ${{ github.token }}
+        run: bash -- "$PREPARE"
+      - name: The suite's stage
+        env:
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          CONTEXT: ${{ inputs.context }}
+          TARGET: ${{ matrix.target }}
+        run: buildah build --target "$TARGET" --file "$DOCKERFILE" "$CONTEXT"
+
+  console:
+    if: inputs.console != ''
+    runs-on: browser
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Assemble the context
+        if: inputs.prepare != ''
+        env:
+          PREPARE: ${{ inputs.prepare }}
+          # This job's own read-only token, to this step alone: a script that
+          # fetches from the repository presents it (no checkout keeps one).
+          REPOSITORY_TOKEN: ${{ github.token }}
+        run: bash -- "$PREPARE"
+      - name: The console, in Chromium
+        env:
+          CONSOLE: ${{ inputs.console }}
+        run: bash -- "$CONSOLE"
+
+  scan:
+    runs-on: brokkr-build
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: PIPELINES/rust/.github/actions/tools@0000000000000000000000000000000000000000 # this pipeline's actions
+        with:
+          tools: trivy
+      - name: Dependencies, secrets and deployment configuration
+        env:
+          SKIP: ${{ inputs.scan-skip-dirs }}
+        run: |
+          # Offline: Trivy reads the versions the lockfiles pin and asks no
+          # package registry.
+          skip=(); [ -z "$SKIP" ] || skip=(--skip-dirs "$SKIP")
+          trivy fs --offline-scan --scanners vuln,secret,misconfig "${skip[@]}" \
+            --format template --template "$TRIVY_HTML_TEMPLATE" --output trivy-report.html .
+          # A critical advisory in a dependency stops the build; the report has the rest.
+          trivy fs --offline-scan --scanners vuln "${skip[@]}" --severity CRITICAL --exit-code 1 .
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-report
+          path: trivy-report.html
+
+  image:
+    runs-on: brokkr-build
+    timeout-minutes: 60
+    # Signing the image's provenance: the job's ID token, for Fulcio, and the
+    # repository's attestations, where the bundle is kept.
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Assemble the context
+        if: inputs.prepare != ''
+        env:
+          PREPARE: ${{ inputs.prepare }}
+          # This job's own read-only token, to this step alone: a script that
+          # fetches from the repository presents it (no checkout keeps one).
+          REPOSITORY_TOKEN: ${{ github.token }}
+        run: bash -- "$PREPARE"
+      - uses: PIPELINES/rust/.github/actions/tools@0000000000000000000000000000000000000000 # this pipeline's actions
+        with:
+          tools: trivy
+      - name: Build
+        env:
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          CONTEXT: ${{ inputs.context }}
+          TARGET: ${{ inputs.image-target }}
+          BUILD_ARGS: ${{ inputs.build-args }}
+        run: |
+          args=()
+          while IFS= read -r arg; do
+            [ -z "$arg" ] || args+=(--build-arg "$arg")
+          done <<< "$BUILD_ARGS"
+          [ -z "$TARGET" ] || args+=(--target "$TARGET")
+          buildah build "${args[@]}" --tag "localhost/image:$GITHUB_SHA" --file "$DOCKERFILE" "$CONTEXT"
+          buildah push --quiet "localhost/image:$GITHUB_SHA" "docker-archive:$RUNNER_TEMP/image.tar"
+      - name: Scan the image before it leaves the runner
+        run: |
+          trivy image --input "$RUNNER_TEMP/image.tar" --offline-scan --scanners vuln,secret \
+            --format template --template "$TRIVY_HTML_TEMPLATE" --output trivy-image-report.html
+          # Its software bill of materials, CycloneDX, from the same archive.
+          trivy image --input "$RUNNER_TEMP/image.tar" --offline-scan --format cyclonedx --output sbom.cdx.json
+          # A critical advisory in the image stops it; the report has the rest.
+          trivy image --input "$RUNNER_TEMP/image.tar" --offline-scan --scanners vuln \
+            --severity CRITICAL --exit-code 1
+      - name: Keep the report and the SBOM
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-report
+          path: |
+            trivy-image-report.html
+            sbom.cdx.json
+          if-no-files-found: ignore
+      - name: Push by digest
+        id: push
+        if: github.event_name != 'pull_request'
+        env:
+          REPOSITORY: ${{ vars.REGISTRY }}/${{ inputs.image }}
+        run: |
+          buildah push --quiet --digestfile "$RUNNER_TEMP/digest" \
+            "localhost/image:$GITHUB_SHA" "docker://$REPOSITORY:$GITHUB_SHA"
+          digest=$(cat "$RUNNER_TEMP/digest")
+          case "$digest" in sha256:[0-9a-f]*) ;; *) echo "the push reported no digest: $digest" >&2; exit 1 ;; esac
+          echo "Pushed $REPOSITORY@$digest"
+          echo "image=$REPOSITORY@$digest" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: PIPELINES/rust/.github/actions/provenance@0000000000000000000000000000000000000000 # this pipeline's actions
+        if: github.event_name != 'pull_request'
+        with:
+          subject-name: ${{ vars.REGISTRY }}/${{ inputs.image }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+      - uses: PIPELINES/rust/.github/actions/sign@0000000000000000000000000000000000000000 # this pipeline's actions
+        if: github.event_name != 'pull_request'
+        with:
+          image: ${{ steps.push.outputs.image }}
+          origin: ${{ vars.BROKKR_ORIGIN }}
+      # The image this run released, by digest, once pushed and signed: an
+      # artifact `image`, read with the stock artifacts API by whoever
+      # deploys it, which verifies its provenance before it does.
+      - name: Name the image released
+        if: github.event_name != 'pull_request'
+        env:
+          IMAGE: ${{ steps.push.outputs.image }}
+        run: |
+          printf '{"image": "%s"}\n' "$IMAGE" > "$RUNNER_TEMP/image.json"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: image
+          path: ${{ runner.temp }}/image.json
+
+  deploy:
+    needs: [lint, deny, check, console, scan, image]
+    if: >-
+      !cancelled() && inputs.environment != '' && github.event_name != 'pull_request'
+      && needs.lint.result == 'success' && needs.deny.result == 'success' && needs.check.result == 'success'
+      && needs.scan.result == 'success' && needs.image.result == 'success'
+      && (needs.console.result == 'success' || needs.console.result == 'skipped')
+    runs-on: brokkr-build
+    timeout-minutes: 20
+    environment: ${{ inputs.environment }}
+    steps:
+      - uses: PIPELINES/rust/.github/actions/verify@0000000000000000000000000000000000000000 # this pipeline's actions
+        with:
+          image: ${{ needs.image.outputs.image }}
+          # This pipeline, as published (rust_pipeline.py): the image job
+          # that signed is one of its jobs, at the commit its caller pins.
+          signer: PIPELINES/rust/.github/workflows/rust.yml
+          workflow: ${{ inputs.workflow }}
+          origin: ${{ vars.BROKKR_ORIGIN }}
+          organization: ${{ vars.BROKKR_ORG }}
+      - uses: PIPELINES/rust/.github/actions/deploy@0000000000000000000000000000000000000000 # this pipeline's actions
+        with:
+          image: ${{ needs.image.outputs.image }}
+          environment: ${{ inputs.environment }}
+          repository: ${{ vars.DEPLOYMENT_REPOSITORY }}
+          file: ${{ vars.DEPLOYMENT_FILE }}
+          token: ${{ secrets.DEPLOYMENT_TOKEN }}
+      # What Argo CD does where one watches the deployment repository.
+      - uses: PIPELINES/rust/.github/actions/tools@0000000000000000000000000000000000000000 # this pipeline's actions
+        if: inputs.rollout != ''
+        with:
+          tools: kubectl
+      - name: Roll the Deployment onto the image
+        if: inputs.rollout != ''
+        env:
+          IMAGE: ${{ needs.image.outputs.image }}
+          ROLLOUT: ${{ inputs.rollout }}
+          KUBE_SERVER: ${{ vars.KUBE_SERVER }}
+          KUBE_CA: ${{ vars.KUBE_CA }}
+          KUBE_TOKEN: ${{ secrets.KUBE_TOKEN }}
+          NAMESPACE: ${{ vars.KUBE_NAMESPACE }}
+        run: |
+          printf '%s' "$KUBE_CA" > "$RUNNER_TEMP/ca.crt"
+          kube() { kubectl --server "$KUBE_SERVER" --certificate-authority "$RUNNER_TEMP/ca.crt" \
+                     --token "$KUBE_TOKEN" --namespace "$NAMESPACE" "$@"; }
+          echo "Deploying $IMAGE"
+          kube set image "deployment/$ROLLOUT" "$ROLLOUT=$IMAGE"
+          kube rollout status "deployment/$ROLLOUT" --timeout=10m
+          echo "$ROLLOUT runs $IMAGE"
