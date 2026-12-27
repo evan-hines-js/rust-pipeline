@@ -204,7 +204,7 @@ jobs:
       # What the stage wrote to /report, coverage for one: kept when it fails too.
       - name: Keep the stage's report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: report-${{ matrix.target }}
           path: ${{ runner.temp }}/report
@@ -254,7 +254,7 @@ jobs:
           trivy fs --offline-scan --scanners vuln "${skip[@]}" --severity CRITICAL --exit-code 1 .
       - name: Keep the report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: trivy-report
           path: trivy-report.html
@@ -310,7 +310,7 @@ jobs:
             --severity CRITICAL --exit-code 1
       - name: Keep the report and the SBOM
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: image-report
           path: |
@@ -349,7 +349,7 @@ jobs:
           IMAGE: ${{ steps.push.outputs.image }}
         run: |
           printf '{"image": "%s"}\n' "$IMAGE" > "$RUNNER_TEMP/image.json"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: github.event_name != 'pull_request'
         with:
           name: image

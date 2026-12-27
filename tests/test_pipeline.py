@@ -113,7 +113,7 @@ class Pipeline(unittest.TestCase):
         self.assertIn("if: github.event_name != 'pull_request'\n", named)
         self.assertIn("IMAGE: ${{ steps.push.outputs.image }}\n", named)
         self.assertIn('run: |\n          printf \'{"image": "%s"}\\n\' "$IMAGE" > "$RUNNER_TEMP/image.json"', named)
-        self.assertTrue(upload.startswith("uses: actions/upload-artifact@v4\n"), upload)
+        self.assertTrue(upload.startswith("uses: actions/upload-artifact@v7\n"), upload)
         self.assertIn("if: github.event_name != 'pull_request'\n", upload)
         self.assertIn("          name: image\n          path: ${{ runner.temp }}/image.json\n", upload + "\n")
         sign = (SOURCE / ".github/actions/sign/action.yml").read_text()
