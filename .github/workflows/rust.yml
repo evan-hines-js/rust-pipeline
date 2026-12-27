@@ -1,12 +1,13 @@
 # The Rust pipeline: one hardened build that any Rust product on Brokkr may
 # call, on every push, pull request and dispatch:
 #
-#   lint     zizmor over the caller's workflows, under one policy
+#   workflows  zizmor over the caller's workflows, under one policy
 #            (actions/lint/zizmor.yml): every action pinned by commit
 #   deny     cargo-deny over the Cargo workspace with its .github/deny.toml:
 #            RustSec advisories, licenses, banned crates, and sources
 #   check    the product's own suite: its Dockerfile's `check` stage, or each
-#            stage it lists, every one in its own runner beside the others
+#            stage it lists, every one in its own runner beside the others,
+#            named by its stage
 #   console  the product's browser tests on the `browser` pool, if it has them
 #   scan     Trivy over the source's dependencies, secrets and configuration;
 #            a critical advisory stops the build
@@ -120,7 +121,7 @@ env:
   BUILDAH_ISOLATION: chroot
 
 jobs:
-  lint:
+  workflows:
     runs-on: brokkr-build
     timeout-minutes: 10
     steps:
@@ -161,6 +162,8 @@ jobs:
           cargo deny --locked --config .github/deny.toml check advisories licenses bans sources
 
   check:
+    # Each stage's job is shown by the stage's own name.
+    name: ${{ matrix.target }}
     runs-on: brokkr-build
     # A fresh runner builds everything cold and runs the whole suite: past an
     # hour on four CPUs for a large workspace.
@@ -186,7 +189,18 @@ jobs:
           DOCKERFILE: ${{ inputs.dockerfile }}
           CONTEXT: ${{ inputs.context }}
           TARGET: ${{ matrix.target }}
-        run: buildah build --target "$TARGET" --file "$DOCKERFILE" "$CONTEXT"
+          REPORT: ${{ runner.temp }}/report
+        run: |
+          mkdir -m 0777 "$REPORT"
+          buildah build --volume "$REPORT:/report" --target "$TARGET" --file "$DOCKERFILE" "$CONTEXT"
+      # What the stage wrote to /report, coverage for one: kept when it fails too.
+      - name: Keep the stage's report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: report-${{ matrix.target }}
+          path: ${{ runner.temp }}/report
+          if-no-files-found: ignore
 
   console:
     if: inputs.console != ''
@@ -334,10 +348,10 @@ jobs:
           path: ${{ runner.temp }}/image.json
 
   deploy:
-    needs: [lint, deny, check, console, scan, image]
+    needs: [workflows, deny, check, console, scan, image]
     if: >-
       !cancelled() && inputs.environment != '' && github.event_name != 'pull_request'
-      && needs.lint.result == 'success' && needs.deny.result == 'success' && needs.check.result == 'success'
+      && needs.workflows.result == 'success' && needs.deny.result == 'success' && needs.check.result == 'success'
       && needs.scan.result == 'success' && needs.image.result == 'success'
       && (needs.console.result == 'success' || needs.console.result == 'skipped')
     runs-on: brokkr-build

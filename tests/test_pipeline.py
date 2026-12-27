@@ -50,7 +50,7 @@ class Pipeline(unittest.TestCase):
         workflow = (SOURCE / rust_pipeline.WORKFLOW).read_text()
         self.assertIn("\npermissions:\n  contents: read\n", workflow)
         jobs = jobs_of(workflow)
-        self.assertEqual(list(jobs), ["lint", "deny", "check", "console", "scan", "image", "deploy"])
+        self.assertEqual(list(jobs), ["workflows", "deny", "check", "console", "scan", "image", "deploy"])
         for name, body in jobs.items():
             self.assertIn("timeout-minutes:", body, name)
             if name == "image":
@@ -71,9 +71,22 @@ class Pipeline(unittest.TestCase):
         jobs = jobs_of((SOURCE / rust_pipeline.WORKFLOW).read_text())
         self.assertIn("    strategy:\n      fail-fast: false\n      matrix:\n"
                       "        target: ${{ fromJSON(inputs.check-targets) }}\n", jobs["check"])
+        self.assertIn("    name: ${{ matrix.target }}\n", jobs["check"])
         self.assertIn("          TARGET: ${{ matrix.target }}\n", jobs["check"])
         self.assertRegex(jobs["deploy"], r"needs: \[[^\]]*\bcheck\b")
         self.assertIn("needs.check.result == 'success'", jobs["deploy"])
+
+    def test_what_a_check_stage_reports_is_kept_when_it_fails_too(self):
+        """Each stage has /report, a folder of its own any user of its may
+        write; what it holds is the run's artifact, named by the stage."""
+        check = jobs_of((SOURCE / rust_pipeline.WORKFLOW).read_text())["check"]
+        self.assertIn('          mkdir -m 0777 "$REPORT"\n', check)
+        self.assertIn('buildah build --volume "$REPORT:/report" --target "$TARGET"', check)
+        keep = check.split("      - name: Keep the stage's report\n")[1]
+        self.assertIn("        if: always()\n", keep)
+        self.assertIn("          name: report-${{ matrix.target }}\n", keep)
+        self.assertIn("          path: ${{ runner.temp }}/report\n", keep)
+        self.assertIn("          if-no-files-found: ignore\n", keep)
 
     def test_the_image_is_signed_right_after_its_push_and_nothing_names_subjects(self):
         """Provenance is signed in the job that pushed, by the pipeline's

@@ -4,9 +4,9 @@ A reusable GitHub Actions workflow that builds, checks, scans, signs and deploys
 
 | Job | What it does |
 | --- | --- |
-| `lint` | zizmor over your workflows, under one policy |
+| `workflows` | zizmor over your workflows, under one policy |
 | `deny` | cargo-deny with your `.github/deny.toml` |
-| `check` | Your Dockerfile's `check` stage, or each stage you list |
+| `check` | Your Dockerfile's `check` stage, or each stage you list in `check-targets`, side by side and named by its stage. What a stage writes to `/report` is kept as the artifact `report-<stage>`, also when it fails |
 | `console` | Your browser tests, if you name a script |
 | `scan` | Trivy over the source. A critical advisory stops the build |
 | `image` | Builds the image, scans it, pushes it by digest, and signs its SLSA provenance |
