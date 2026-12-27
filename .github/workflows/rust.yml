@@ -26,7 +26,8 @@
 #            image's provenance with stock cosign (actions/verify): signed by
 #            this pipeline's workflow under the organization's token issuer,
 #            for this repository's run of the caller's workflow on this ref;
-#            records the image in the deployment repository and, if asked,
+#            records the image in the deployment repository, with the
+#            product's chart as built where it names one, and, if asked,
 #            rolls a Deployment onto it
 #
 # Every job builds with rootless Buildah in its own ephemeral runner, with no
@@ -95,6 +96,13 @@ on:
         default: ""
       environment:
         description: The protected environment the deploy job waits in; no deploy when empty
+        type: string
+        default: ""
+      chart:
+        description: >
+          The chart's directory in the caller's repository, which the deploy
+          puts at the same path in the deployment repository, in the image's
+          commit; none when empty
         type: string
         default: ""
       rollout:
@@ -367,6 +375,11 @@ jobs:
           workflow: ${{ inputs.workflow }}
           origin: ${{ vars.BROKKR_ORIGIN }}
           organization: ${{ vars.BROKKR_ORG }}
+      # The commit built, whose chart is deployed with its image.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.chart != ''
+        with:
+          persist-credentials: false
       - uses: PIPELINES/rust/.github/actions/deploy@0000000000000000000000000000000000000000 # this pipeline's actions
         with:
           image: ${{ needs.image.outputs.image }}
@@ -374,6 +387,7 @@ jobs:
           repository: ${{ vars.DEPLOYMENT_REPOSITORY }}
           file: ${{ vars.DEPLOYMENT_FILE }}
           token: ${{ secrets.DEPLOYMENT_TOKEN }}
+          chart: ${{ inputs.chart }}
       # What Argo CD does where one watches the deployment repository.
       - uses: PIPELINES/rust/.github/actions/tools@0000000000000000000000000000000000000000 # this pipeline's actions
         if: inputs.rollout != ''

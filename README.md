@@ -10,7 +10,7 @@ A reusable GitHub Actions workflow that builds, checks, scans, signs and deploys
 | `console` | Your browser tests, if you name a script |
 | `scan` | Trivy over the source. A critical advisory stops the build |
 | `image` | Builds the image, scans it, pushes it by digest, and signs its SLSA provenance |
-| `deploy` | Waits for a reviewer, verifies the provenance, and records the image in a deployment repository |
+| `deploy` | Waits for a reviewer, verifies the provenance, and records the image in a deployment repository, with your chart if you name one |
 
 A pull request stops after the image is built and scanned.
 
@@ -42,6 +42,12 @@ A pull request stops after the image is built and scanned.
 
 `.github/workflows/rust.yml` describes every input.
 
+### Deploy your chart with your image
+
+If your Helm chart lives beside your code, name its directory in `chart`. A deploy then puts that directory, as it was in the commit you built, at the same path in the deployment repository. The chart and the image land in one commit. Files you deleted from the chart are deleted there too.
+
+Keep `DEPLOYMENT_FILE`, which names the image, outside that directory.
+
 ## What it needs
 
 - Runners labelled `brokkr-build`, with rootless Buildah. The `console` job runs on `browser`.
@@ -58,7 +64,7 @@ A pull request stops after the image is built and scanned.
 | `predicate.py` | Writes the SLSA provenance predicate from the job's ID token |
 | `sigstore.py` | Signs an image, and verifies an image's or a file's provenance |
 | `attach.sh` | Attaches a Sigstore bundle to an image in its registry |
-| `deploy.sh` | Sets the image in one file of the deployment repository |
+| `deploy.sh` | Sets the image in one file of the deployment repository, and replaces your chart there with the one you built |
 
 You can run `sigstore.py verify` on its own to check an image before you deploy it.
 

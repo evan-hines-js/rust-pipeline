@@ -1,7 +1,8 @@
 name: Deploy by record
 description: >
   Record an artifact, by digest, in the deployment repository: set one YAML
-  line of one file to it, commit, push (scripts/deploy.sh,
+  line of one file to it, and replace the product's chart there with the
+  built commit's where one is named; commit, push (scripts/deploy.sh,
   copied in when the pipeline is published).
   Whatever applies that repository (Argo CD) never chooses a version itself.
 inputs:
@@ -20,6 +21,11 @@ inputs:
   token:
     description: A token that may push to the deployment repository
     required: true
+  chart:
+    description: >
+      The chart's directory, the same path in the product's checkout and in
+      the deployment repository; none when empty
+    default: ""
 runs:
   using: composite
   steps:
@@ -30,4 +36,5 @@ runs:
         DEPLOYMENT_REPOSITORY: ${{ inputs.repository }}
         DEPLOYMENT_FILE: ${{ inputs.file }}
         DEPLOYMENT_TOKEN: ${{ inputs.token }}
+        CHART: ${{ inputs.chart }}
       run: bash "${{ github.action_path }}/deploy.sh"
