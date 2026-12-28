@@ -3,8 +3,8 @@ rules:
   unpinned-uses:
     config:
       policies:
-        # Brokkr serves these itself, from bundles in its own release, by
-        # major only: a commit pin is never a bundle (its runners' action store).
+        # A Brokkr installation patches these on their release tags: a commit
+        # of GitHub's names the unpatched one, which refuses Brokkr's service.
         actions/upload-artifact: ref-pin
         actions/download-artifact: ref-pin
         # Every other action and called workflow, by commit.
