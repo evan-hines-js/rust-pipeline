@@ -93,8 +93,11 @@ def git_header(token):
 
 
 def git(*args, env=None):
-    return subprocess.run(["git", "-c", "user.name=Update proposals", "-c", "user.email=proposals@noreply.invalid",
-                           *args], check=True, env=env, capture_output=True, text=True).stdout
+    done = subprocess.run(["git", "-c", "user.name=Update proposals", "-c", "user.email=proposals@noreply.invalid",
+                           *args], env=env, capture_output=True, text=True)
+    if done.returncode:
+        raise SystemExit(f"git {args[0]} failed: {(done.stderr or done.stdout).strip()}")
+    return done.stdout
 
 
 def submit(branch, title, summary, paths, replace=False):
@@ -112,8 +115,8 @@ def submit(branch, title, summary, paths, replace=False):
     if not git("diff", "--cached", "--name-only", "--", *paths).strip():
         print("nothing changed: no pull request")
         return
-    git("checkout", "-q", "-B", branch)
     git("commit", "-q", "--only", "-m", title, "--", *paths)
+    change = git("rev-parse", "HEAD").strip()
     # The job's checkout credential is left out; this token, in git's
     # environment rather than its arguments, is the only one sent.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG_")}
@@ -122,6 +125,11 @@ def submit(branch, title, summary, paths, replace=False):
                 "GIT_CONFIG_KEY_1": f"http.{origin}/.extraheader",
                 "GIT_CONFIG_VALUE_1": git_header(token)})
     url, ref = f"{server}/{repository}", f"refs/heads/{branch}"
+    # Onto the default branch as it is now, which may have moved since this
+    # job's commit: GitHub refuses a branch with older workflow files than its.
+    git("fetch", "-q", url, f"refs/heads/{base}", env=env)
+    git("checkout", "-q", "-B", branch, "FETCH_HEAD")
+    git("cherry-pick", change)
     mode = "--no-force"
     if replace:
         remote = git("ls-remote", url, ref, env=env).split()

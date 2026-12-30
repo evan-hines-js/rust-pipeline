@@ -262,6 +262,46 @@ class RepositoryHost(unittest.TestCase):
         self.assertEqual(sent["GIT_CONFIG_KEY_1"], "http.http://bitbucket.test:7990/.extraheader")
         self.assertNotIn("brokkr.test", json.dumps([args, sent["GIT_CONFIG_KEY_1"]]))
 
+    def test_a_proposal_starts_from_the_default_branch_as_it_is_now(self):
+        """The default branch moved while the update was made: the proposal
+        is on its newest commit, or says what Git could not put there."""
+        spec = importlib.util.spec_from_file_location("propose_moved", ACTIONS / "agent/propose.py")
+        propose = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(propose)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            host, job, summary, event = root / "octo/app", root / "job", root / "summary", root / "event"
+            summary.write_text("why")
+            event.write_text('{"repository": {"default_branch": "trunk"}}')
+            host.mkdir(parents=True)
+            git(host, "init", "-q", "-b", "trunk")
+            for name in ("Cargo.lock", "ci.yml"):
+                (host / name).write_text("old\n")
+            git(host, "add", "-A")
+            git(host, "commit", "-qm", "first")
+            git(root, "clone", "-q", str(host), str(job))
+            (host / "ci.yml").write_text("new\n")
+            git(host, "commit", "-qam", "the workflow moved")
+            env = {"GITHUB_EVENT_PATH": str(event), "GITHUB_REPOSITORY": "octo/app",
+                   "REPOSITORY_HOST_URL": str(root), "PUSH_TOKEN": "fixture"}
+            before = os.getcwd()
+            os.chdir(job)
+            try:
+                with patch.dict(os.environ, env), patch.object(propose, "on_github", return_value=True), \
+                        patch.object(propose, "open_pull", return_value=7):
+                    (job / "Cargo.lock").write_text("updated\n")
+                    self.assertEqual(propose.submit("updates/app", "Update", summary, ["Cargo.lock"], replace=True), 7)
+                    shown = [subprocess.run(["git", "-C", str(host), "show", f"updates/app:{name}"], check=True,
+                                            capture_output=True, text=True).stdout for name in ("Cargo.lock", "ci.yml")]
+                    self.assertEqual(shown, ["updated\n", "new\n"])
+                    git(job, "checkout", "-q", "trunk")
+                    git(job, "reset", "-q", "--hard", "HEAD~1")
+                    (job / "ci.yml").write_text("another\n")
+                    with self.assertRaisesRegex(SystemExit, "cherry-pick failed: .*(conflict|could not apply)"):
+                        propose.submit("updates/other", "Update", summary, ["ci.yml"], replace=True)
+            finally:
+                os.chdir(before)
+
     def test_a_repository_on_github_is_pushed_and_proposed_there(self):
         """GitHub's git takes a token as a password alone, and its API opens
         the pull request; the 422 for one already open from the branch is
