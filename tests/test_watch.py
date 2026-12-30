@@ -530,7 +530,7 @@ class Watch(unittest.TestCase):
         lock = {"lockfileVersion": 3, "packages": {"": {}, "node_modules/lodash": {"version": "4.17.20"},
                                                    "node_modules/express": {"version": "4.18.2"},
                                                    "node_modules/left-pad": {"version": "1.3.0"}}}
-        package = {"name": "ledger", "dependencies": {"lodash": "^4.17.20", "express": "^4.18.2"},
+        package = {"name": "ledger", "scripts": {"test": "node --test"}, "dependencies": {"lodash": "^4.17.20", "express": "^4.18.2"},
                    "devDependencies": {"left-pad": "1.3.0", "jest": "^29"}}
         self.project({"package.json": json.dumps(package), "package-lock.json": json.dumps(lock),
                       "index.js": "module.exports = 1;\n"})
@@ -954,6 +954,37 @@ class Watch(unittest.TestCase):
         self.watch = load(held={"smalvec": {"below": "2.0.0", "why": why}})
         with self.registries(), self.assertRaisesRegex(ValueError, "held: nothing here depends on smalvec"):
             self.watch.scan()
+
+    def test_a_python_projects_tests_are_run(self):
+        self.project({"requirements.txt": "requests==2.31.0\n"})
+        python, failing = self.watch.ecosystems.ECOSYSTEMS["PyPI"], {
+            "exit": 1, "tests": 3, "failures": 1, "errors": 0, "skipped": 0, "failing": ["a"], "reports": []}
+        with patch.object(python, "test", return_value=failing) as ran, patch.dict(os.environ, self.env):
+            results = self.watch.tested({"ecosystems": ["PyPI"]}, self.repo)[0]
+        self.assertEqual((ran.call_count, results["failing"], self.watch.passed(results)), (1, ["a"], False))
+
+    def test_packages_without_tests_are_installed_and_said_to_be_untested(self):
+        """A package.json that names no `test` script has none to fail; installing it still can."""
+        cargo, npm = self.watch.CARGO, self.watch.ecosystems.ECOSYSTEMS["npm"]
+        ran, code = [], [0]
+        passing = {"exit": 0, "tests": 3, "failures": 0, "errors": 0, "skipped": 0, "failing": [], "reports": []}
+        package = {"private": True, "scripts": {"build": "true"}, "devDependencies": {"lodash": "4.17.21"}}
+        self.rust()
+        self.project_more({"package.json": json.dumps(package)})
+        ticket = {"ecosystems": ["npm", "crates.io"]}
+        with patch.object(npm, "run", side_effect=lambda argv, *_: ran.append(argv[1]) or _[-1].append("") or code[0]), \
+                patch.object(cargo, "test", return_value=passing) as crates, patch.dict(os.environ, self.env):
+            results = self.watch.tested(ticket, self.repo)[0]
+            self.assertTrue(self.watch.passed(results), results)
+            self.assertEqual((ran, results["command"]), (["ci"], cargo.test_command))
+            code[0] = 1
+            self.assertFalse(self.watch.passed(self.watch.tested(ticket, self.repo)[0]), "what does not install does not pass")
+            code[0] = 0
+            crates.return_value = {**passing, "tests": 0}
+            self.assertFalse(self.watch.passed(self.watch.tested(ticket, self.repo)[0]), "something must have run a test")
+            crates.return_value = passing
+            (self.repo / "package.json").write_text(json.dumps({**package, "scripts": {"test": "node --test"}}))
+            self.assertFalse(self.watch.passed(self.watch.tested(ticket, self.repo)[0]), "its own tests must run where it has them")
 
     def test_npm_moves_what_package_json_names_and_leaves_what_it_cannot(self):
         npm, ran = self.watch.ecosystems.ECOSYSTEMS["npm"], []

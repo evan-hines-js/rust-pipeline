@@ -130,7 +130,8 @@ class Ecosystem:
     osv = ""
     manifests = ()
     editable = re.compile(r"$^")
-    test_command = ""
+    # Its tests' command, for a person to read; None where it has none of its own and another's prove it.
+    test_command = None
     # Whether OSV keeps advisories for it, and why a release with none is wanted.
     advised = True
     newer = "newer release"
@@ -171,6 +172,10 @@ class Ecosystem:
     def release(self, repo):
         """The project's own version, when its update must move it on to publish."""
         return None
+
+    def tests(self, work):
+        """Whether the project has tests of this ecosystem to run."""
+        return bool(self.test_command)
 
     def shown(self, package, version):
         """A version, for a person to read."""
@@ -318,9 +323,13 @@ class Npm(Ecosystem):
                 left.append(item)
         return left
 
+    def tests(self, work):
+        """A package.json need name no `test` script: npm's failure to find one says nothing of an update."""
+        return "test" in (json.loads((Path(work) / "package.json").read_text()).get("scripts") or {})
+
     def test(self, work, env, log):
         code = self.run(["npm", "ci", "--no-audit", "--no-fund"], work, env, log)
-        if code == 0:
+        if code == 0 and self.tests(work):
             code = self.run(["npm", "test"], work, env, log)
         return {"exit": code, **self.results(log[-1]), "reports": []}
 
@@ -344,6 +353,7 @@ class PyPI(Ecosystem):
     osv = "PyPI"
     manifests = ("requirements.txt", "pyproject.toml")
     editable = re.compile(r"(?:[\w.-]+/)*(?:requirements[\w.-]*\.txt|pyproject\.toml|[\w.-]+\.py)")
+    test_command = "python -m pytest (or unittest)"
     PIN = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*==\s*([0-9][0-9A-Za-z.!+-]*)")
     PRERELEASE = re.compile(r"(?i)(a|b|rc|dev)\d*")
 
@@ -1467,4 +1477,4 @@ UNWATCHED = {"go.mod": "Go", "Gemfile": "Bundler", "composer.json": "Composer"}
 def detected(repo):
     """The ecosystems a repository uses: none where nothing of it has tests, which every update must pass."""
     found = [e for e in ECOSYSTEMS.values() if e.detect(repo)]
-    return found if any(e.test_command is not None for e in found) else []
+    return found if any(e.test_command for e in found) else []

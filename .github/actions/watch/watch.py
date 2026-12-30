@@ -668,7 +668,7 @@ def make_patch(ticket):
             summary.write("Made without a model:\n\n" + "\n".join(
                 f"- `{i['package']}` {step(i)}" for i in made) + "\n\n")
         if left or ticket["repairs"] or failed:
-            tests = " and ".join([f"`{eco.test_command}`" for eco in used(ticket) if eco.test_command]
+            tests = " and ".join([f"`{eco.test_command}`" for eco in used(ticket) if eco.tests(work)]
                                  + [f"`./{script}`" for script in CHECKS])
             prompt = (f"Apply this update plan to the checkout, then run the project's tests ({tests}) until they "
                       "pass:\n" + json.dumps({"plan": left, "failed_checks": ticket["repairs"]}))
@@ -871,16 +871,16 @@ def tested(ticket, work):
     # An ecosystem with no tests of its own (the toolchain) is proven by the others'.
     for eco in used(ticket):
         if eco.test_command:
-            runs.append({"command": eco.test_command, **eco.test(work, build_env(), log)})
-    total = {"command": " && ".join(r["command"] for r in runs if r["command"]), "exit": max(r["exit"] for r in runs),
+            runs.append({"command": eco.test_command, "own": eco.tests(work), **eco.test(work, build_env(), log)})
+    total = {"command": " && ".join(r["command"] for r in runs if r["own"]), "exit": max(r["exit"] for r in runs),
              "failing": [name for r in runs for name in r["failing"]]}
     total.update({key: sum(r[key] for r in runs) for key in ("tests", "failures", "errors", "skipped")})
     for script in CHECKS:
         total["command"] += f" && ./{script}"
         if CARGO.check(script, work, build_env(), log):
             total["exit"], total["errors"] = 1, total["errors"] + 1
-    # Each ecosystem must run tests of its own: one green suite proves nothing of another.
-    if any(r["tests"] <= r["skipped"] for r in runs):
+    # Each ecosystem that has tests must run them, and one of them must: one green suite proves nothing of another.
+    if any(r["tests"] <= r["skipped"] for r in runs if r["own"]) or not any(r["own"] for r in runs):
         total["exit"] = total["exit"] or 1
     return total, "\n".join(log), [Path(report) for r in runs for report in r["reports"]]
 
@@ -979,6 +979,10 @@ def review(ticket):
                     "update workflow leaves out.")
     if ticket["held"]:
         rows.append("**Held back** by this repository's update workflow:\n\n" + "\n".join("- " + r for r in ticket["held"]))
+    without = [eco.osv for eco in used(ticket) if eco.test_command and not eco.tests(work)]
+    if without:
+        rows.append(f"**No tests of their own:** the {', '.join(without)} packages. They install, and that is all "
+                    "that was checked of them.")
     if any(item["ecosystem"] == DOCKERFILE.osv for item in ticket["plan"]):
         rows.append("**Not built here:** the images of the Dockerfiles this changes. Build them before you merge, "
                     "or let this repository's own checks do it.")
