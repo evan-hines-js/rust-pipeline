@@ -1122,6 +1122,79 @@ class Watch(unittest.TestCase):
         self.assertIn('+channel = "1.99.0"', patch_text)
         self.assertIn('+version = "1.6.1"', patch_text)
 
+    def test_only_what_failed_before_is_let_off(self):
+        """By name and by count; nothing that stops a build, loses a test, or
+        fails where the update passed before."""
+        def of(failing, tests=5, errors=0, **more):
+            return {"exit": 101 if failing or errors else 0, "tests": tests, "failures": len(failing), "errors": errors,
+                    "skipped": 0, "failing": failing, **more}
+        before = {"tests": 5, "failing": ["a::x", "a::x", "b::y"]}
+        for results, passes in ((of([]), True), (of(["a::x"]), False),
+                                (of(["a::x"], before=before), True), (of(["b::y", "a::x", "a::x"], before=before), True),
+                                (of(["b::y", "b::y"], before=before), False), (of(["c::z"], before=before), False),
+                                (of(["a::x"], tests=4, before=before), False), (of(["a::x"], errors=1, before=before), False),
+                                (of(["a::x"], before=None), False), ({**of(["a::x"], before=before), "failures": 2}, False),
+                                ({**of([], before=before), "exit": 101}, False)):
+            with self.subTest(results):
+                self.assertIs(self.watch.passed(results), passes)
+
+    def test_a_test_that_fails_without_the_update_is_nobodys_to_repair(self):
+        """The untouched tree is tested on the same machine: what fails there
+        too needs no model and blocks nothing, and the pull request names it."""
+        cargo, real = self.watch.CARGO, subprocess.run
+        for broken, asks in ((["old::kill"], 0), (["old::kill", "new::parse"], 1)):
+            with self.subTest(broken):
+                self.setUp()
+                ticket, cargo, prompts, trees = self.test_a_rust_target_reads_its_lockfile_and_its_toolchain(), self.watch.CARGO, [], []
+
+                def test(work, env, log):
+                    updated = 'version = "1.6.1"' in (work / "Cargo.lock").read_text()
+                    trees.append(updated)
+                    failing = broken if updated else ["old::kill"]
+                    log.append("test output")
+                    return {"exit": 101, "tests": 3, "failures": len(failing), "errors": 0, "skipped": 0,
+                            "failing": failing, "reports": []}
+
+                def moved(work, plan, env, log, refresh):
+                    (work / "Cargo.lock").write_text(cargo_lock(serde="1.0.200", smallvec="1.6.1", rand="0.8.5"))
+                    return []
+
+                def run(argv, *args, **kwargs):
+                    if argv[0] == "sh":
+                        prompts.append(next(a for a in argv if str(a).startswith("Apply this update plan")))
+                        return subprocess.CompletedProcess(argv, 0)
+                    return real(argv, *args, **kwargs)
+                with self.registries(), self.image(), patch.object(cargo, "apply", side_effect=moved), \
+                        patch.object(cargo, "test", side_effect=test), \
+                        patch.object(self.watch.subprocess, "run", side_effect=run):
+                    self.watch.make_patch(ticket)
+                    self.assertEqual((trees, len(prompts)), ([True, False], asks))
+                    self.assertIn('+version = "1.6.1"', (self.repo / "proposal/fix.patch").read_text())
+                    if asks:
+                        self.assertIn('Leave them, and the code they test, as they are: ["old::kill"]', prompts[0])
+                        with self.assertRaises(SystemExit):
+                            self.watch.verify(ticket)
+                        continue
+                    self.watch.verify(ticket)
+                    self.watch.proven(ticket)
+                said = self.watch.described(json.loads((self.repo / "tested/verification.json").read_text()))
+                self.assertIn("**Failing in this sandbox without the update too**, which says nothing of it: `old::kill`.", said)
+
+    def test_a_failing_test_the_ticket_repairs_is_never_let_off(self):
+        self.assertIsNone(self.watch.untouched({"repairs": [{"check": "tests", "test": "old::kill"}]}))
+
+    def test_a_workspace_that_does_not_build_is_an_error(self):
+        cargo = self.watch.CARGO
+        self.rust()
+
+        def run(argv, work, env, log):
+            log.append("error: could not compile `ledger`" if argv[1] == "test" else "")
+            return 101 if argv[1] == "test" else 0
+        with self.registries(), self.image(), patch.object(cargo, "run", side_effect=run), \
+                patch.object(cargo, "toolchain", return_value=(0, {})):
+            found = cargo.test(self.repo, {}, [])
+        self.assertEqual((found["exit"], found["errors"], found["failing"]), (101, 1, []))
+
     @contextmanager
     def image(self):
         """The sandbox image's rustup home, carrying Brokkr's pinned toolchain."""

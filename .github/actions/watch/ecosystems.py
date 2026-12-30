@@ -770,7 +770,10 @@ class Cargo(Ecosystem):
                 code = self.run(["cargo", "test", "--locked", "--offline", "--workspace", "--no-fail-fast",
                                  *left_out], at, built, log)
             total["exit"] = total["exit"] or code
-            for key, value in self.results(log[-1]).items():
+            found = self.results(log[-1])
+            # One that never got as far as a failing test: it did not build, or could not be fetched.
+            found["errors"] += bool(code and not found["failures"])
+            for key, value in found.items():
                 total[key] += value
         return {**total, "command": " && ".join(commands)}
 
