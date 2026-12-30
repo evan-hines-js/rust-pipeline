@@ -863,6 +863,13 @@ def described(results):
     return text
 
 
+def counted(results):
+    """The tests' result in a line, for the status the proposed commit shows."""
+    old = len(results["failing"])
+    text = f"{results['tests'] - results['skipped'] - old} tests passed"
+    return text + (f"; {old} fail without the update too" if old else "")
+
+
 def tested(ticket, work):
     """The project's own tests, each ecosystem's, on the patched tree, with
     no model, repository or runner credential: their results together, the
@@ -1037,7 +1044,7 @@ def apply_here(ticket):
 def publish(ticket):
     """Every delivery, a mirror's or an application's, is a pull request whose
     patch passed its tests: without a passing test run, none is opened."""
-    proven(ticket)
+    results = proven(ticket)
     branch = "updates/" + ticket["name"]
     found = propose.pull_from(branch)
     if found and f"`{ticket['fingerprint']}`" in (found.get("body") or ""):
@@ -1047,7 +1054,11 @@ def publish(ticket):
         # the patch is checked against the scan's snapshot before it is staged.
         candidate(ticket)
         paths = (queue_patch if ticket["kind"] == "mirror" else apply_here)(ticket)
-        number = propose.submit(branch, ticket["title"], REVIEWED / "body.md", paths, replace=True)
+        # A mirror's proposal is a patch in its queue, not the code tested.
+        shown = None if ticket["kind"] == "mirror" else {
+            "commit": ticket["sha"], "description": counted(results), "target_url": os.environ["RUN_URL"],
+            "context": f"brokkr / {os.environ['GITHUB_WORKFLOW']} (tests)"}
+        number = propose.submit(branch, ticket["title"], REVIEWED / "body.md", paths, replace=True, tested=shown)
         if number is None:
             raise SystemExit("The reviewed patch changes nothing here.")
     report(f"Pull request #{number}: {ticket['title']}.")

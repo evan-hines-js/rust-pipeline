@@ -282,6 +282,7 @@ jobs:
       - name: Propose the reviewed patch
         id: pr
         env:
+          RUN_URL: ${{ vars.BROKKR_ORIGIN }}/#/${{ vars.WATCH_ORG }}/run/${{ github.repository }}/${{ github.run_id }}/attempts/${{ github.run_attempt }}
           MIRROR_GIT: ${{ vars.MIRROR_GIT }}
           WATCH_READ_TOKEN: ${{ secrets.WATCH_READ_TOKEN }}
           PUSH_TOKEN: ${{ secrets.WATCH_WRITE_TOKEN }}

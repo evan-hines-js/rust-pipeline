@@ -161,7 +161,7 @@ Set these for the repository:
 | `AI_API_KEY` | secret | The provider's key |
 | `WATCH_READ_TOKEN` | secret | For GitHub or a mirror sync: a token that can read the repositories |
 
-Then create the environment `automation`, limited to the default branch, with the secret `WATCH_WRITE_TOKEN`: a token that can push a branch and open a pull request.
+Then create the environment `automation`, limited to the default branch, with the secret `WATCH_WRITE_TOKEN`: a token that can push a branch and open a pull request, and on GitHub write commit statuses, so the pull request shows the tests it passed.
 
 | Job | Runs the project's code | Holds |
 | --- | --- | --- |

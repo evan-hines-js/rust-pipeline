@@ -100,10 +100,13 @@ def git(*args, env=None):
     return done.stdout
 
 
-def submit(branch, title, summary, paths, replace=False):
+def submit(branch, title, summary, paths, replace=False, tested=None):
     """The pull request's number, or None when nothing changed. A pull request
     already open from `branch` is kept; with `replace`, it takes this title and
-    summary too."""
+    summary too. `tested` is the tests this change passed: the `commit` they ran
+    on it at, and what a status says of them. GitHub shows a pull request the
+    statuses of its own commit alone, so the one proposed gets this status, where
+    it is the very code tested: the default branch has not moved since."""
     summary = summary.read_text().strip() or "The agent gave no summary."
     event = json.load(open(os.environ["GITHUB_EVENT_PATH"]))
     repository = os.environ["GITHUB_REPOSITORY"]
@@ -129,6 +132,7 @@ def submit(branch, title, summary, paths, replace=False):
     # job's commit: GitHub refuses a branch with older workflow files than its.
     git("fetch", "-q", url, f"refs/heads/{base}", env=env)
     git("checkout", "-q", "-B", branch, "FETCH_HEAD")
+    onto = git("rev-parse", "HEAD").strip()
     git("cherry-pick", change)
     mode = "--no-force"
     if replace:
@@ -136,6 +140,9 @@ def submit(branch, title, summary, paths, replace=False):
         mode = f"--force-with-lease={ref}:{remote[0] if remote else ''}"
     git("push", mode, url, f"HEAD:{ref}", env=env)
     print("pushed", branch)
+    if tested and on_github() and onto == tested["commit"]:
+        call("POST", f"https://api.github.com/repos/{repository}/statuses/{git('rev-parse', 'HEAD').strip()}",
+             {"state": "success", **{k: tested[k] for k in ("context", "description", "target_url")}}, "PUSH_TOKEN")
     body = summary[:30000]
     made = open_pull(branch, base, title, body)
     if made is not None:

@@ -304,6 +304,59 @@ class RepositoryHost(unittest.TestCase):
             finally:
                 os.chdir(before)
 
+    def test_a_proposal_on_github_shows_the_tests_it_passed(self):
+        """GitHub shows a pull request the statuses of its own commit, and the
+        run's go to the commit it started from. The commit proposed gets the
+        tests' result, only where it is the code they ran on."""
+        spec = importlib.util.spec_from_file_location("propose_tested", ACTIONS / "agent/propose.py")
+        propose = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(propose)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            host, job, summary, event = root / "octo/app", root / "job", root / "summary", root / "event"
+            summary.write_text("why")
+            event.write_text('{"repository": {"default_branch": "main"}}')
+            host.mkdir(parents=True)
+            git(host, "init", "-q", "-b", "main")
+            (host / "Cargo.lock").write_text("old\n")
+            (host / "ci.yml").write_text("old\n")
+            git(host, "add", "-A")
+            git(host, "commit", "-qm", "first")
+            git(root, "clone", "-q", str(host), str(job))
+            head = lambda ref: subprocess.run(["git", "-C", str(host), "rev-parse", ref], check=True,
+                                              capture_output=True, text=True).stdout.strip()
+            tested = {"commit": head("main"), "context": "brokkr / Update watch (tests)",
+                      "description": "3 tests passed", "target_url": "https://brokkr.test/run/1"}
+            env = {"GITHUB_EVENT_PATH": str(event), "GITHUB_REPOSITORY": "octo/app",
+                   "REPOSITORY_HOST_URL": str(root), "PUSH_TOKEN": "fixture"}
+            sent, before = [], os.getcwd()
+            os.chdir(job)
+            try:
+                with patch.dict(os.environ, env), patch.object(propose, "on_github", return_value=True), \
+                        patch.object(propose, "open_pull", return_value=7), \
+                        patch.object(propose, "call", side_effect=lambda *a: sent.append(a) or {}):
+                    (job / "Cargo.lock").write_text("updated\n")
+                    propose.submit("updates/app", "Update", summary, ["Cargo.lock"], replace=True, tested=tested)
+                    self.assertEqual(sent, [("POST", f"https://api.github.com/repos/octo/app/statuses/{head('updates/app')}",
+                                             {"state": "success", "context": tested["context"],
+                                              "description": "3 tests passed", "target_url": tested["target_url"]}, "PUSH_TOKEN")])
+                    # The default branch moved since: the commit proposed is not the code tested.
+                    (host / "ci.yml").write_text("new\n")
+                    git(host, "commit", "-qam", "moved")
+                    git(job, "checkout", "-q", "main")
+                    git(job, "reset", "-q", "--hard", "HEAD~1")
+                    (job / "Cargo.lock").write_text("newer\n")
+                    propose.submit("updates/app", "Update", summary, ["Cargo.lock"], replace=True, tested=tested)
+                    self.assertEqual(len(sent), 1)
+            finally:
+                os.chdir(before)
+
+    def test_the_tests_result_a_proposal_shows_counts_what_failed_before(self):
+        watch = load()
+        self.assertEqual(watch.counted({"tests": 71, "skipped": 1, "failing": []}), "70 tests passed")
+        self.assertEqual(watch.counted({"tests": 1028, "skipped": 0, "failing": ["a"] * 53}),
+                         "975 tests passed; 53 fail without the update too")
+
     def test_a_repository_on_github_is_pushed_and_proposed_there(self):
         """GitHub's git takes a token as a password alone, and its API opens
         the pull request; the 422 for one already open from the branch is
@@ -1797,7 +1850,7 @@ RUN curl https://archive.test/tor-0.4.9.tar.gz
         API, as the job."""
         (self.repo / "tested/verification.json").write_text(json.dumps(self.proposal()))
         (self.root / "event.json").write_text('{"repository":{"default_branch":"main"}}')
-        ticket = {"name": "payments", "kind": "app", "title": "Update commons-io:commons-io",
+        ticket = {"name": "payments", "kind": "app", "sha": "a" * 40, "title": "Update commons-io:commons-io",
                   "fingerprint": "0123456789abcdef"}
         propose, posts, edits, asked = self.watch.propose, [], [], []
         refusal = "pull.DuplicatePullRequestException"
@@ -1819,7 +1872,7 @@ RUN curl https://archive.test/tor-0.4.9.tar.gz
             found = {"number": 7, "head": {"ref": posts[-1]["fromRef"]["id"].removeprefix("refs/heads/")}, "body": "an older plan"}
             return io.BytesIO(json.dumps([{"number": 3, "head": {"ref": "other"}}, found]).encode())
 
-        env = dict(self.env, PUSH_TOKEN="fixture", GITHUB_TOKEN="job-token", GITHUB_API_URL="https://brokkr.test/api/v3",
+        env = dict(self.env, PUSH_TOKEN="fixture", RUN_URL="https://brokkr.test/run/1", GITHUB_WORKFLOW="Update watch", GITHUB_TOKEN="job-token", GITHUB_API_URL="https://brokkr.test/api/v3",
                    GITHUB_EVENT_PATH=str(self.root / "event.json"))
         before = os.getcwd()
         os.chdir(self.repo)
@@ -1858,10 +1911,10 @@ RUN curl https://archive.test/tor-0.4.9.tar.gz
     def test_the_publisher_stops_at_any_other_refusal(self):
         (self.repo / "tested/verification.json").write_text(json.dumps(self.proposal()))
         (self.root / "event.json").write_text('{"repository":{"default_branch":"main"}}')
-        ticket = {"name": "payments", "kind": "app", "title": "Update", "fingerprint": "0123456789abcdef"}
+        ticket = {"name": "payments", "kind": "app", "sha": "a" * 40, "title": "Update", "fingerprint": "0123456789abcdef"}
         refusals = ((422, {"message": "Validation Failed", "errors": [{"message": "No commits between main and x"}]}),
                     (403, {"message": "Resource not accessible by integration"}))
-        env = dict(self.env, PUSH_TOKEN="fixture", GITHUB_TOKEN="job-token", GITHUB_API_URL="https://brokkr.test/api/v3",
+        env = dict(self.env, PUSH_TOKEN="fixture", RUN_URL="https://brokkr.test/run/1", GITHUB_WORKFLOW="Update watch", GITHUB_TOKEN="job-token", GITHUB_API_URL="https://brokkr.test/api/v3",
                    GITHUB_EVENT_PATH=str(self.root / "event.json"))
         before = os.getcwd()
         os.chdir(self.repo)
