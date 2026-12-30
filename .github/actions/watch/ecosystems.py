@@ -459,8 +459,10 @@ class Cargo(Ecosystem):
     manifests = ("Cargo.toml",)
     editable = re.compile(r"(?:[\w.-]+/)*(?:Cargo\.(?:toml|lock)|[\w.-]+\.rs)")
     resolves = True
-    # The packages whose tests the caller leaves out.
+    # The packages whose tests the caller leaves out, and its Script that
+    # writes the files it generates from the code.
     untested = ()
+    generated = None
     REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
     INDEX = "https://index.crates.io/"
     # The sandbox image's rustup home (deploy/Dockerfile's guest-tools stage),
@@ -614,6 +616,15 @@ class Cargo(Ecosystem):
         workspace's toolchain and the crates already fetched. Its exit code."""
         code, built = self.toolchain(work, work, env, log)
         return code or self.run(["./" + script], work, {**built, "CARGO_NET_OFFLINE": "true"}, log)
+
+    def generate(self, work, env, log):
+        """The files the caller generates from its code, written anew by its
+        script, with every lockfile's crates fetched first. Its exit code."""
+        for lock in own_files(work, "Cargo.lock"):
+            code = self.run(["cargo", "fetch", "--locked"], (Path(work) / lock).parent, self.online(env), log)
+            if code:
+                return code
+        return self.check(self.generated.run, work, env, log)
 
     def toolchain(self, at, work, env, log):
         """Where the workspace at `at` builds: on the release the nearest
@@ -967,6 +978,21 @@ class Submodule(Ecosystem):
         return []
 
 
+class Script:
+    """A script of the caller's own and the files and folders it writes, as it
+    says of them: {"run": "scripts/generate", "writes": ["deploy/crds"]}."""
+    PATH = re.compile(r"(?!\.)[\w.-]+(?:/(?!\.)[\w.-]+)*")
+
+    def __init__(self, what, said):
+        if set(said) != {"run", "writes"} or not said["writes"] or not all(
+                self.PATH.fullmatch(path) for path in [said["run"], *said["writes"]]):
+            raise ValueError(what + ': {"run": a script of the repository, "writes": [the files and folders it writes]}')
+        self.run, self.places = said["run"], said["writes"]
+
+    def writes(self, path):
+        return any(path == place or path.startswith(place + "/") for place in self.places)
+
+
 class Vendored(Ecosystem):
     """The crates a repository carries under [patch] with changes of its own,
     each against crates.io's newest release. Only the repository knows how it
@@ -985,7 +1011,6 @@ class Vendored(Ecosystem):
     osv = "vendored crate"
     test_command = None
     advised = False
-    PATH = re.compile(r"(?!\.)[\w.-]+(?:/(?!\.)[\w.-]+)*")
 
     def __init__(self, cargo):
         self.cargo, self.caller, self.said = cargo, None, ""
@@ -1002,18 +1027,8 @@ class Vendored(Ecosystem):
     def precedence(self, version):
         return self.cargo.precedence(version)
 
-    def called(self, caller):
-        if caller and (set(caller) != {"run", "writes"} or not caller["writes"]
-                       or not all(self.PATH.fullmatch(path) for path in [caller["run"], *caller["writes"]])):
-            raise ValueError('vendored: {"run": the script that moves them, "writes": [the folders it writes]}')
-        self.caller = caller
-
     def detect(self, repo):
         return bool(self.caller and self.cargo.crates(repo)[1])
-
-    def writes(self, path):
-        """Whether the caller's script may write this path."""
-        return bool(self.caller) and any(path.startswith(folder + "/") for folder in self.caller["writes"])
 
     def dependencies(self, repo):
         found = {}
@@ -1034,7 +1049,7 @@ class Vendored(Ecosystem):
             for version in (item["installed"], item["version"]):
                 self.run(["cargo", "info", "--quiet", "--registry", "crates-io", f"{item['package']}@{version}"],
                          work.parent, env, log)
-        self.run([work / self.caller["run"], *(f"{i['package']}={i['version']}" for i in plan)], work, env, log)
+        self.run([work / self.caller.run, *(f"{i['package']}={i['version']}" for i in plan)], work, env, log)
         self.said = log[-1]
         now = self.dependencies(work)[0]
         made = [i for i in plan if (i["package"], i["version"]) in now]

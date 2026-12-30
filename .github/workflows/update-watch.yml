@@ -38,6 +38,10 @@ on:
         description: 'The script that moves the crates kept under [patch] with changes, and the folders it writes, as JSON, {"run": "...", "writes": ["..."]}'
         type: string
         default: "null"
+      generated:
+        description: 'The script that writes the files generated from the code, and those files or folders, as JSON, {"run": "...", "writes": ["..."]}'
+        type: string
+        default: "null"
       checks:
         description: The repository's own scripts to pass beside its tests, a JSON list of paths, each run at its root and offline
         type: string
@@ -78,6 +82,7 @@ env:
   WATCH_UNTESTED: ${{ inputs.untested }}
   WATCH_HELD: ${{ inputs.held }}
   WATCH_VENDORED: ${{ inputs.vendored }}
+  WATCH_GENERATED: ${{ inputs.generated }}
   WATCH_CHECKS: ${{ inputs.checks }}
   MAVEN_REPOSITORY: ${{ inputs.maven-repository }}
 

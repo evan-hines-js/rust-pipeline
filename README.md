@@ -107,6 +107,7 @@ Its inputs, all optional:
 | `untested` | Packages of a Cargo workspace to leave out of the tests, such as `'["needs-root"]'`. The pull request names them |
 | `held` | Dependencies to keep below a release for now, and why. Every report and pull request lists them |
 | `vendored` | The script that moves crates you carry with your own changes, and the folders it writes. See below |
+| `generated` | The script that writes files from your code, such as Kubernetes resource definitions, and what it writes: `'{"run": "scripts/generate", "writes": ["deploy/crds"]}'`. It is run after every change, without network access |
 | `checks` | Scripts of your own that must pass too, such as `'["scripts/check-driver"]'`. Each runs from the repository's root, without network access; crates of every lockfile are already downloaded |
 | `maven-repository` | Your mirror of Maven Central |
 | `kind` | `mirrors` for a repository that runs Brokkr's [mirror sync](https://github.com/evan-hines-js/brokkr/tree/main/examples/mirrors). It then patches each mirror whose entry in `mirrors.json` has `watch`, for advisories only |

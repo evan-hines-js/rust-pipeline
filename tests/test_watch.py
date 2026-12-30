@@ -134,9 +134,10 @@ def osv(path, body=None):
 
 
 VENDORED = {"run": "move.sh", "writes": ["changes", "vendor"]}
+GENERATED = {"run": "generate", "writes": ["deploy/crds", "deploy/all.yaml"]}
 
 
-def load(kind="app", trees=(), untested=(), held=None, vendored=None, checks=()):
+def load(kind="app", trees=(), untested=(), held=None, vendored=None, checks=(), generated=None):
     """The watch as its workflow runs it for a caller of this kind."""
     for name in ("ecosystems", "manifest", "propose", "post"):
         sys.modules.pop(name, None)
@@ -144,7 +145,7 @@ def load(kind="app", trees=(), untested=(), held=None, vendored=None, checks=())
     module = importlib.util.module_from_spec(spec)
     with patch.dict(os.environ, WATCH_KIND=kind, WATCH_TREES=json.dumps(trees), WATCH_UNTESTED=json.dumps(untested),
                     WATCH_HELD=json.dumps(held or {}), WATCH_VENDORED=json.dumps(vendored),
-                    WATCH_CHECKS=json.dumps(checks)):
+                    WATCH_CHECKS=json.dumps(checks), WATCH_GENERATED=json.dumps(generated)):
         spec.loader.exec_module(module)
     return module
 
@@ -164,6 +165,7 @@ class Called(unittest.TestCase):
         for wrong in ({"kind": "mirrors", "untested": ["gui"]}, {"kind": "mirrors", "held": {"serde": {"below": "2.0.0", "why": "x"}}}, {"held": {"serde": "x"}},
                       {"vendored": {"run": "move.sh"}}, {"vendored": {"run": "move.sh", "writes": []}}, {"vendored": {"run": "../move.sh", "writes": ["vendor"]}},
                       {"vendored": {"run": "move.sh", "writes": [".github"]}}, {"kind": "mirrors", "vendored": VENDORED},
+                      {"generated": {"run": "generate", "writes": []}}, {"kind": "mirrors", "generated": GENERATED},
                       {"kind": "mirrors", "checks": ["check"]}, {"checks": ["../check"]}, {"checks": ["/bin/true"]}, {"checks": ["check --fast"]},
                       {"kind": "mirrors", "trees": [{"path": "../x"}]},
                       {"kind": "other"}):
@@ -173,7 +175,7 @@ class Called(unittest.TestCase):
     def test_what_the_caller_says_reaches_the_watch(self):
         workflow = WORKFLOW.read_text()
         for name, of in (("WATCH_KIND", "kind"), ("WATCH_TREES", "trees"), ("WATCH_UNTESTED", "untested"), ("WATCH_HELD", "held"),
-                         ("WATCH_VENDORED", "vendored"), ("WATCH_CHECKS", "checks"),
+                         ("WATCH_VENDORED", "vendored"), ("WATCH_GENERATED", "generated"), ("WATCH_CHECKS", "checks"),
                          ("MAVEN_REPOSITORY", "maven-repository")):
             self.assertIn(f"\n  {name}: ${{{{ inputs.{of} }}}}\n", workflow)
             self.assertIn(f"\n      {of}:\n", workflow.split("\njobs:\n")[0])
@@ -1032,7 +1034,7 @@ class Watch(unittest.TestCase):
             self.assertEqual(moves, [{"package": url, "from": "0.1.2", "to": "0.1.10", "why": "planned"}])
             self.watch.verify(ticket)
             self.assertEqual(self.watch.apply_here(ticket), ["runtime/module"])
-        self.assertEqual(seen, ["0.1.10"] * 3, "what the model did inside the submodule is no part of the patch")
+        self.assertEqual(seen, ["0.1.10", "0.1.2", "0.1.10", "0.1.10"], "what the model did inside the submodule is no part of the patch")
         self.assertIn("Nothing you change inside a submodule is kept: runtime/module.", asked[0])
         listed = subprocess.run(["git", "-C", str(self.repo), "ls-files", "-s", "runtime/module"], capture_output=True,
                                 text=True, check=True).stdout
@@ -1118,7 +1120,7 @@ class Watch(unittest.TestCase):
         self.project_more({"Cargo.toml": '[workspace]\n[patch.crates-io]\nrand = { path = "vendor/rand" }\n',
                            "vendor/rand/Cargo.toml": '[package]\nname = "rand"\nversion = "0.7.3"\n'})
         self.assertNotIn(self.watch.VENDORED, self.watch.ecosystems.detected(self.repo))
-        self.assertFalse(self.watch.VENDORED.writes("vendor/rand/Cargo.toml"))
+        self.assertIsNone(self.watch.VENDORED.caller)
 
     def test_what_a_build_leaves_never_reaches_the_patch(self):
         """A nested workspace's target folder, which no .gitignore names; but
@@ -1163,6 +1165,8 @@ class Watch(unittest.TestCase):
             return []
 
         def test(work, env, log):
+            if 'version = "1.6.1"' not in (work / "Cargo.lock").read_text():
+                return {"exit": 0, "tests": 3, "failures": 0, "errors": 0, "skipped": 0, "failing": [], "reports": []}
             runs.append(work)
             outcome = 101 if len(runs) <= failing else 0
             log.append("error[E0425]: no function `thread_rng`" if len(runs) == 1 else f"error: run {len(runs)}")
@@ -1244,6 +1248,84 @@ class Watch(unittest.TestCase):
                     self.watch.proven(ticket)
                 said = self.watch.described(json.loads((self.repo / "tested/verification.json").read_text()))
                 self.assertIn("**Failing in this sandbox without the update too**, which says nothing of it: `old::kill`.", said)
+
+    def test_a_model_repairing_a_build_is_told_what_failed_before(self):
+        """The updated tree does not build, so it names no test: the untouched one does."""
+        ticket, cargo, prompts = self.test_a_rust_target_reads_its_lockfile_and_its_toolchain(), self.watch.CARGO, []
+
+        def test(work, env, log):
+            updated = 'version = "1.6.1"' in (work / "Cargo.lock").read_text()
+            log.append("error: could not compile `ledger`")
+            return {"exit": 101, "tests": 0 if updated else 3, "failures": 0 if updated else 1, "errors": int(updated),
+                    "skipped": 0, "failing": [] if updated else ["old::kill"], "reports": []}
+
+        def moved(work, plan, env, log, refresh):
+            (work / "Cargo.lock").write_text(cargo_lock(serde="1.0.200", smallvec="1.6.1", rand="0.8.5"))
+            return []
+        with self.registries(), self.image(), patch.object(cargo, "apply", side_effect=moved), \
+                patch.object(cargo, "test", side_effect=test), \
+                patch.object(self.watch, "asked", side_effect=lambda t, w, s, prompt: prompts.append(prompt)):
+            self.watch.make_patch(ticket)
+        self.assertIn('Leave them, and the code they test, as they are: ["old::kill"]', prompts[0])
+
+    def generating(self, script, passes_on):
+        """An update of a checkout with a file it generates from its code, whose
+        tests pass once that file holds `passes_on`; the prompts, and the paths
+        its patch changes."""
+        self.watch = load(generated=GENERATED)
+        cargo, prompts = self.watch.CARGO, []
+        self.project_more({"generate": "#!/bin/sh\n" + script, "deploy/crds/ledger.yaml": "old\n", "deploy/all.yaml": "old\n"})
+        (self.repo / "generate").chmod(0o755)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "a generated file")
+        ticket, real = self.test_a_rust_target_reads_its_lockfile_and_its_toolchain(), cargo.run
+
+        def test(work, env, log):
+            good = 'version = "1.6.1"' not in (work / "Cargo.lock").read_text() \
+                or (work / "deploy/all.yaml").read_text() == passes_on
+            log.append("" if good else "the snapshot is stale")
+            return {"exit": 0 if good else 101, "tests": 3, "failures": 0, "errors": 0 if good else 1, "skipped": 0,
+                    "failing": [], "reports": []}
+
+        def moved(work, plan, env, log, refresh):
+            (work / "Cargo.lock").write_text(cargo_lock(serde="1.0.200", smallvec="1.6.1", rand="0.8.5"))
+            return []
+
+        def run(argv, at, env, log):
+            if argv[0] == "cargo":
+                log.append("")
+                return 0
+            return real(argv, at, env, log)
+        with self.registries(), self.image(), patch.object(cargo, "apply", side_effect=moved), \
+                patch.object(cargo, "test", side_effect=test), patch.object(cargo, "run", side_effect=run), \
+                patch.object(cargo, "toolchain", side_effect=lambda at, work, env, log: (0, env)), \
+                patch.object(self.watch, "asked", side_effect=lambda t, w, s, prompt: (
+                    prompts.append(prompt), (w / "source").write_text("changed\n") if len(prompts) == 3 else None)):
+            self.watch.make_patch(ticket)
+            if (self.repo / "proposal/fix.patch").read_text().count("+++ b/source"):
+                return prompts, None
+            return prompts, self.watch.candidate(ticket)[1]
+
+    def test_what_a_repository_generates_from_its_code_is_written_by_its_script(self):
+        """Before the tests that compare it, with no model; and its files are no others' to change."""
+        prompts, paths = self.generating("echo new | tee deploy/crds/ledger.yaml > deploy/all.yaml\n", "new\n")
+        self.assertEqual(prompts, [])
+        self.assertTrue({"deploy/all.yaml", "deploy/crds/ledger.yaml"} <= set(paths), paths)
+
+    def test_a_model_is_told_what_a_script_writes_and_that_it_failed(self):
+        prompts, _ = self.generating("echo no function thread_rng; exit 1\n", "new\n")
+        self.assertEqual(len(prompts), self.watch.TURNS)
+        self.assertIn("no function thread_rng", prompts[0])
+        self.assertIn("`./generate` writes these from the code, and is run after you: deploy/crds, deploy/all.yaml.", prompts[0])
+
+    def test_what_a_model_changed_last_is_generated_from_too(self):
+        self.generating("[ -f source ] && cp source deploy/all.yaml; true\n", "never\n")
+        made = (self.repo / "proposal/fix.patch").read_text().split("diff --git a/deploy/all.yaml")[1].split("diff --git")[0]
+        self.assertIn("+changed", made)
+
+    def test_a_script_may_write_only_where_it_says(self):
+        with self.assertRaisesRegex(ValueError, "unexpected path .*deploy/other.yaml"):
+            self.generating("echo new | tee deploy/other.yaml > deploy/all.yaml\n", "new\n")
 
     def test_a_failing_test_the_ticket_repairs_is_never_let_off(self):
         self.assertIsNone(self.watch.untouched({"repairs": [{"check": "tests", "test": "old::kill"}]}))
