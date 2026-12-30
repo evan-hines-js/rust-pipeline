@@ -30,6 +30,10 @@ on:
         description: Packages of a Cargo workspace its tests leave out, a JSON list; the pull request names them
         type: string
         default: "[]"
+      held:
+        description: 'Dependencies kept below a release, as JSON, {"name": {"below": "2.0.0", "why": "..."}}; every pull request names them'
+        type: string
+        default: "{}"
       maven-repository:
         description: Where Maven artifacts come from, the one address the sandbox needs for them
         type: string
@@ -64,6 +68,7 @@ env:
   WATCH_KIND: ${{ inputs.kind }}
   WATCH_TREES: ${{ inputs.trees }}
   WATCH_UNTESTED: ${{ inputs.untested }}
+  WATCH_HELD: ${{ inputs.held }}
   MAVEN_REPOSITORY: ${{ inputs.maven-repository }}
 
 jobs:
@@ -110,8 +115,8 @@ jobs:
           if-no-files-found: error
   patch:
     # A Playlet sandbox: the model's key, the scanned tree and the package
-    # registries; no repository credential. A lockfile move or a toolchain
-    # pin is made by the ecosystem's own tool; only what needs code, by the model.
+    # registries; no repository credential. The ecosystem's own tool makes the
+    # moves; the model changes code only where the tests then fail.
     needs: scan
     if: needs.scan.result == 'success' && needs.scan.outputs.tickets != '[]'
     runs-on: ${{ vars.AGENT_POOL }}
@@ -119,7 +124,8 @@ jobs:
       fail-fast: false
       matrix:
         ticket: ${{ fromJSON(needs.scan.outputs.tickets) }}
-    timeout-minutes: 60
+    # The tests run here too, cold, before a model is asked.
+    timeout-minutes: 180
     steps:
       - uses: actions/download-artifact@v8
         with:

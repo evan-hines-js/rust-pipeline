@@ -133,13 +133,14 @@ def osv(path, body=None):
     return next(r for r in ADVISORIES.values() if r["id"] == path.split("/", 1)[1])
 
 
-def load(kind="app", trees=(), untested=()):
+def load(kind="app", trees=(), untested=(), held=None):
     """The watch as its workflow runs it for a caller of this kind."""
     for name in ("ecosystems", "manifest", "propose", "post"):
         sys.modules.pop(name, None)
     spec = importlib.util.spec_from_file_location("watch_under_test", WATCH / "watch.py")
     module = importlib.util.module_from_spec(spec)
-    with patch.dict(os.environ, WATCH_KIND=kind, WATCH_TREES=json.dumps(trees), WATCH_UNTESTED=json.dumps(untested)):
+    with patch.dict(os.environ, WATCH_KIND=kind, WATCH_TREES=json.dumps(trees), WATCH_UNTESTED=json.dumps(untested),
+                    WATCH_HELD=json.dumps(held or {})):
         spec.loader.exec_module(module)
     return module
 
@@ -156,14 +157,14 @@ def git(root, *args):
 
 class Called(unittest.TestCase):
     def test_only_an_application_builds_against_trees_or_leaves_packages_untested(self):
-        for wrong in ({"kind": "mirrors", "untested": ["gui"]}, {"kind": "mirrors", "trees": [{"path": "../x"}]},
+        for wrong in ({"kind": "mirrors", "untested": ["gui"]}, {"kind": "mirrors", "held": {"serde": {"below": "2.0.0", "why": "x"}}}, {"held": {"serde": "x"}}, {"kind": "mirrors", "trees": [{"path": "../x"}]},
                       {"kind": "other"}):
             with self.subTest(wrong), self.assertRaises(ValueError):
                 load(**wrong)
 
     def test_what_the_caller_says_reaches_the_watch(self):
         workflow = WORKFLOW.read_text()
-        for name, of in (("WATCH_KIND", "kind"), ("WATCH_TREES", "trees"), ("WATCH_UNTESTED", "untested"),
+        for name, of in (("WATCH_KIND", "kind"), ("WATCH_TREES", "trees"), ("WATCH_UNTESTED", "untested"), ("WATCH_HELD", "held"),
                          ("MAVEN_REPOSITORY", "maven-repository")):
             self.assertIn(f"\n  {name}: ${{{{ inputs.{of} }}}}\n", workflow)
             self.assertIn(f"\n      {of}:\n", workflow.split("\njobs:\n")[0])
@@ -575,13 +576,13 @@ class Watch(unittest.TestCase):
         self.assertEqual(self.outputs()["status"], "unsupported")
         summary = (self.root / "summary").read_text()
         self.assertIn("No manifest the watch reads (pom.xml, package.json, requirements.txt, pyproject.toml, "
-                      "rust-toolchain.toml, Cargo.toml)", summary)
+                      "rust-toolchain.toml, .gitmodules, Cargo.toml)", summary)
         self.assertIn("It uses Go, which the watch does not read.", summary)
 
     def rust(self):
         """This checkout made a Cargo workspace pinning its toolchain twice."""
         self.project({"Cargo.toml": '[workspace]\nmembers = ["crates/ledger"]\n', "Cargo.lock": cargo_lock(),
-                      "crates/ledger/Cargo.toml": '[package]\nname = "ledger"\n',
+                      "crates/ledger/Cargo.toml": '[package]\nname = "ledger"\n\n[dependencies]\nrand = "0.7"\nserde = "1"\n',
                       "crates/ledger/src/lib.rs": "pub fn total() -> u32 { 1 }\n",
                       "rust-toolchain.toml": toolchain("1.98.1"), "policy/rust-toolchain.toml": toolchain("1.98.1")})
 
@@ -591,13 +592,13 @@ class Watch(unittest.TestCase):
         self.assertEqual(cargo.dependencies(self.repo), (
             {("rand", "0.7.3"): ["Cargo.lock"], ("serde", "1.0.100"): ["Cargo.lock"],
              ("smallvec", "1.6.0"): ["Cargo.lock"]},
-            ["Cargo.lock — playlet 0.1.0 (git+https://example.test/playlet?rev=abc: not crates.io)"]))
+            ["Cargo.lock — playlet (git+https://example.test/playlet?rev=abc: not crates.io)"]))
         self.assertEqual(rust.dependencies(self.repo),
                          ({("rust", "1.98.1"): ["policy/rust-toolchain.toml", "rust-toolchain.toml"]}, []))
-        # What the workspace declares takes its newest release; what that pulls in, only fixes.
+        # What the workspace's own crates declare takes its newest release; the rest follows.
         self.assertTrue(cargo.takes_newest(self.repo, "serde", "1.0.100"))
         self.assertFalse(cargo.takes_newest(self.repo, "smallvec", "1.6.0"))
-        self.assertEqual(cargo.declared(str(self.repo), "fixture"), {("rand", "0.7.3"), ("serde", "1.0.100")},
+        self.assertEqual(cargo.declared(self.repo, "Cargo.lock"), {("rand", "0.7.3"), ("serde", "1.0.100")},
                          "a Git or path dependency is no crates.io coordinate")
         # Cargo's ^: within the major, or the minor below 1.0, or the patch below 0.1.
         self.assertEqual([cargo.compatible("1.6.0", v) for v in ("1.13.2", "2.0.0")], [True, False])
@@ -614,13 +615,14 @@ class Watch(unittest.TestCase):
         self.assertEqual((json.loads(out["tickets"]), out["status"]), (["payments"], "proposed"))
         ticket = json.loads((self.repo / "scan/payments.json").read_text())
         self.assertEqual(ticket["ecosystems"], ["Rust", "crates.io"])
-        # rand 0.8 is a major release away: no lockfile move takes it unasked.
+        # An application takes a major release too (rand 0.8); smallvec, which it
+        # does not declare, the least release that fixes its advisory.
         self.assertEqual([(i["ecosystem"], i["package"], i["installed"], i["version"]) for i in ticket["plan"]],
-                         [("Rust", "rust", "1.98.1", "1.99.0"), ("crates.io", "serde", "1.0.100", "1.0.200"),
-                          ("crates.io", "smallvec", "1.6.0", "1.6.1")])
-        self.assertEqual(ticket["title"], "Fix CVE-2021-25900 in rust, serde, smallvec")
+                         [("Rust", "rust", "1.98.1", "1.99.0"), ("crates.io", "rand", "0.7.3", "0.8.5"),
+                          ("crates.io", "serde", "1.0.100", "1.0.200"), ("crates.io", "smallvec", "1.6.0", "1.6.1")])
+        self.assertEqual(ticket["title"], "Fix CVE-2021-25900 in rand, rust, serde, smallvec")
         summary = (self.root / "summary").read_text()
-        for line in ("Unresolved declaration: Cargo.lock — playlet 0.1.0",
+        for line in ("Unresolved declaration: Cargo.lock — playlet (git",
                      "- [CVE-2021-25900](https://osv.dev/vulnerability/RUSTSEC-2021-0003) · Critical (9.8) · "
                      "2021-01-08 · smallvec · 1.6.0 → 1.6.1",
                      "- rust · 1.98.1 → 1.99.0 · new stable toolchain", "- serde · 1.0.100 → 1.0.200 · newer release"):
@@ -636,14 +638,10 @@ class Watch(unittest.TestCase):
         ran = []
 
         def cargo_run(argv, at, env, log):
-            """cargo update --precise moves serde, but not smallvec."""
+            """Cargo with a registry: what a requirement refuses stays, and smallvec stays whatever is asked."""
             ran.append((argv, {key: env.get(key) for key in ("CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN")}))
-            if argv[:2] == ["cargo", "update"]:
-                name, installed = argv[-1].split("@")
-                if name == "smallvec":
-                    return 101
-                (at / "Cargo.lock").write_text((at / "Cargo.lock").read_text().replace(
-                    f'name = "{name}"\nversion = "{installed}"', f'name = "{name}"\nversion = "{argv[3]}"'))
+            asks = (at / "crates/ledger/Cargo.toml").read_text()
+            (at / "Cargo.lock").write_text(cargo_lock(serde="1.0.200", rand="0.8.5" if 'rand = "0.8"' in asks else "0.7.3"))
             return 0
         rust_items, cargo_items = ticket["plan"][:1], ticket["plan"][1:]
         log = []
@@ -651,34 +649,32 @@ class Watch(unittest.TestCase):
         self.assertEqual((work / "policy/rust-toolchain.toml").read_text(), toolchain("1.99.0"))
         self.assertEqual((work / "rust-toolchain.toml").read_text(), toolchain("1.99.0"))
         with self.image(), patch.dict(os.environ, self.env), patch.object(cargo, "run", side_effect=cargo_run):
-            left = cargo.apply(work, cargo_items, {"PATH": "/usr/bin"}, log)
+            left = cargo.apply(work, cargo_items, {"PATH": "/usr/bin"}, log, refresh=True)
         self.assertEqual([i["package"] for i in left], ["smallvec"], "what Cargo could not move is the model's")
+        self.assertEqual((work / "crates/ledger/Cargo.toml").read_text(),
+                         '[package]\nname = "ledger"\n\n[dependencies]\nrand = "0.8"\nserde = "1"\n')
+        # As far as the requirements go, with them raised together, then what is left alone, and together.
+        self.assertEqual([argv for argv, _ in ran], [["cargo", "update"]] * 4)
         # The image's cargo, whatever the workspace now pins: only it reaches crates.io.
-        self.assertEqual([argv for argv, _ in ran], [
-            ["cargo", "update", "--precise", "1.0.200", "-p", "serde@1.0.100"],
-            ["cargo", "update", "--precise", "1.6.1", "-p", "smallvec@1.6.0"]])
         self.assertEqual([homes for _, homes in ran], [
             {"CARGO_HOME": str(self.root / "watch-rust/cargo"), "RUSTUP_HOME": str(self.root / "opt-rust"),
-             "RUSTUP_TOOLCHAIN": "1.98.1-x86_64-unknown-linux-gnu"}] * 2)
-        self.assertIn('name = "serde"\nversion = "1.0.200"', (work / "Cargo.lock").read_text())
+             "RUSTUP_TOOLCHAIN": "1.98.1-x86_64-unknown-linux-gnu"}] * 4)
 
         # The checked patch: the planned moves, and what the resolver adds for a
         # planned package (serde's new serde_derive).
-        moved = cargo_lock(serde="1.0.200", smallvec="1.6.1", serde_needs=("serde_derive", "smallvec"),
+        moved = cargo_lock(serde="1.0.200", smallvec="1.6.1", rand="0.8.5", serde_needs=("serde_derive", "smallvec"),
                            extra=f'\n[[package]]\nname = "serde_derive"\nversion = "1.0.200"\nsource = "{REGISTRY}"\n')
         both = {"rust-toolchain.toml": toolchain("1.99.0"), "policy/rust-toolchain.toml": toolchain("1.99.0")}
         self.patched(ticket, {"Cargo.lock": moved, **both, "crates/ledger/src/lib.rs": "pub fn total() -> u32 { 2 }\n"})
         with self.registries():
             self.assertEqual(self.watch.candidate(ticket)[1], ["Cargo.lock", "crates/ledger/src/lib.rs",
                                                                "policy/rust-toolchain.toml", "rust-toolchain.toml"])
-        # rand moves up within its range, but neither serde nor smallvec needs
-        # it: `cargo update -p` of the plan's crates would leave it where it was.
         for edits, reason in (
-                ({"Cargo.lock": cargo_lock(serde="1.0.200", smallvec="1.6.1", rand="0.7.4"), **both},
-                 "rand 0.7.3 → 0.7.4: no planned package needs it"),
-                ({"Cargo.lock": cargo_lock(serde="1.0.200", smallvec="1.6.1"), "rust-toolchain.toml": toolchain("1.99.0")},
+                ({"Cargo.lock": cargo_lock(serde="1.0.200", smallvec="1.6.1"), **both},
+                 "Cargo.lock: rand is planned at 0.8.5, the patch has 0.7.3"),
+                ({"Cargo.lock": cargo_lock(serde="1.0.200", smallvec="1.6.1", rand="0.8.5"), "rust-toolchain.toml": toolchain("1.99.0")},
                  "Rust rust: the plan locks 1.99.0, the patch 1.98.1, 1.99.0"),
-                ({"Cargo.lock": cargo_lock(serde="1.0.200", smallvec="1.6.1"), **both, "build.sh": "curl x\n"},
+                ({"Cargo.lock": cargo_lock(serde="1.0.200", smallvec="1.6.1", rand="0.8.5"), **both, "build.sh": "curl x\n"},
                  "unexpected path or file mode in the proposed change: build.sh")):
             self.patched(ticket, edits)
             with self.registries(), self.assertRaisesRegex(ValueError, re.escape(reason)):
@@ -734,13 +730,12 @@ class Watch(unittest.TestCase):
         ticket = self.serde_ticket()
         moved = self.checked(ticket, serde_lock("1.0.231"))
         self.assertEqual(moved, [
-            {"ecosystem": "crates.io", "package": "serde", "from": "1.0.230", "to": "1.0.231", "why": "planned"},
-            {"ecosystem": "crates.io", "package": "serde_core", "from": "1.0.230", "to": "1.0.231",
+            {"package": "serde", "from": "1.0.230", "to": "1.0.231", "why": "planned"},
+            {"package": "serde_core", "from": "1.0.230", "to": "1.0.231",
              "why": "needed by the plan"},
-            {"ecosystem": "crates.io", "package": "serde_derive", "from": "1.0.230", "to": "1.0.231",
+            {"package": "serde_derive", "from": "1.0.230", "to": "1.0.231",
              "why": "needed by the plan"}])
-        # What a planned crate reaches may move up within its compatible
-        # range, or be added; and anything may be dropped.
+        # What a planned crate reaches may move up, or be added; anything may be dropped.
         reached = serde_lock("1.0.231", needs={"proc-macro2": ["itoa", "unicode-ident"]},
                              extra=locked("itoa", "1.0.15"), **{"unicode-ident": "1.0.19"})
         self.assertEqual([(m["package"], m["from"], m["to"], m["why"]) for m in self.checked(ticket, reached)
@@ -750,7 +745,7 @@ class Watch(unittest.TestCase):
                           ("serde_derive", "1.0.230", "1.0.231", "needed by the plan"),
                           ("unicode-ident", "1.0.18", "1.0.19", "needed by the plan")])
         dropped = serde_lock("1.0.231").replace(locked("rand", "0.7.3"), "").replace(' "rand",\n', "")
-        self.assertIn({"ecosystem": "crates.io", "package": "rand", "from": "0.7.3", "to": None, "why": "no longer needed"},
+        self.assertIn({"package": "rand", "from": "0.7.3", "to": None, "why": "no longer needed"},
                       self.checked(ticket, dropped))
 
         # The pull request lists every package that moved, planned or carried along.
@@ -762,43 +757,260 @@ class Watch(unittest.TestCase):
                     "- `serde_derive` 1.0.230 → 1.0.231 · needed by the plan"):
             self.assertIn(row, body)
 
-    def test_cargo_may_not_move_down_across_a_major_or_off_the_plan(self):
+    def test_an_applications_lockfile_follows_the_plan_and_moves_nothing_declared_unnamed(self):
         ticket = self.serde_ticket()
+        pinned = serde_lock("1.0.231", **{"proc-macro2": "1.0.94"})
+        self.assertIn({"package": "proc-macro2", "from": "1.0.95", "to": "1.0.94", "why": "down, as a newer release pins it"},
+                      self.checked(ticket, pinned))
+        self.assertIn("proc-macro2 moved down, 1.0.95 → 1.0.94", self.checked({**ticket, "kind": "mirror"}, pinned))
+        rest = self.checked(ticket, serde_lock("1.0.231", rand="0.7.4", syn="3.0.0", extra=locked("openssl-src", "300.5.1")))
+        self.assertEqual([(m["package"], m["from"], m["to"], m["why"]) for m in rest if not m["package"].startswith("serde")],
+                         [("openssl-src", None, "300.5.1", "needed by a newer release"),
+                          ("rand", "0.7.3", "0.7.4", "newest compatible release"),
+                          ("syn", None, "3.0.0", "needed by the plan"), ("syn", "2.0.104", None, "no longer needed")])
+        undeclared = serde_lock("1.0.231", extra=locked("curl", "0.4.1")).replace(' "rand",\n "serde",', ' "curl",\n "rand",\n "serde",')
         for lock, reason in (
-                (serde_lock("1.0.231", **{"proc-macro2": "1.0.94"}), "proc-macro2 moved down, 1.0.95 → 1.0.94"),
-                (serde_lock("1.0.231", syn="3.0.0"), "syn moved from 2.0.104 to 3.0.0, beyond its compatible range"),
-                (serde_lock("1.0.231", rand="0.8.5"), "rand moved from 0.7.3 to 0.8.5, beyond its compatible range"),
-                (serde_lock("1.0.232"), "crates.io serde: the plan locks 1.0.231, the patch 1.0.232"),
-                (serde_lock(core="1.0.231"), "crates.io serde: the plan locks 1.0.231, the patch 1.0.230"),
-                # Nothing planned needs rand: `cargo update -p serde` leaves it.
-                (serde_lock("1.0.231", rand="0.7.4"), "rand 0.7.3 → 0.7.4: no planned package needs it"),
+                (serde_lock("1.0.231", rand="0.8.5"), "rand is declared at 0.8.5, which the plan does not name"),
+                (serde_lock("1.0.231", rand="0.7.2"), "rand is declared at 0.7.2, which the plan does not name"),
+                (serde_lock("2.0.0"), "serde is planned at 1.0.231, the patch has 2.0.0"),
+                (serde_lock(core="1.0.231"), "serde is planned at 1.0.231, the patch has 1.0.230"),
+                (undeclared, "curl is newly declared, and no planned package needs it")):
+            moved = self.checked(ticket, lock)
+            self.assertIsInstance(moved, str, reason)
+            self.assertIn(reason, moved)
+
+    def test_a_mirrors_lockfile_moves_only_what_its_fix_needs(self):
+        ticket = {**self.serde_ticket(), "kind": "mirror"}
+        self.assertEqual(len(self.checked(ticket, serde_lock("1.0.231"))), 3)
+        for lock, reason in (
+                (serde_lock("1.0.231", rand="0.7.4"), "rand is declared at 0.7.4, which the plan does not name"),
                 (serde_lock("1.0.231", extra=locked("openssl-src", "300.5.1")),
                  "openssl-src 300.5.1 was added: no planned package needs it")):
-            moved = self.checked(ticket, lock)
-            self.assertIsInstance(moved, str, lock)
-            self.assertIn(reason, moved)
+            self.assertIn(reason, self.checked(ticket, lock))
+        before = serde_lock(extra=locked("itoa", "1.0.1"))
+        cargo = self.watch.ecosystems.ECOSYSTEMS["crates.io"]
+
+        def state(lock):
+            (self.repo / "Cargo.lock").write_text(lock)
+            return cargo.state(self.repo)
+        with self.assertRaisesRegex(ValueError, "itoa 1.0.1 → 1.0.2: no planned package needs it"):
+            cargo.changes(state(before), state(serde_lock("1.0.231", extra=locked("itoa", "1.0.2"))), ticket["plan"], False)
+
+    def test_a_requirement_is_raised_only_where_it_refuses_the_release(self):
+        cargo = self.watch.ecosystems.ECOSYSTEMS["crates.io"]
+        for asked, installed, version, now in (
+                ("1", "1.4.0", "2.1.3", "2"), ("1.4", "1.4.0", "2.1.3", "2.1"), ("0.7", "0.7.3", "0.8.5", "0.8"),
+                ("0", "0.7.3", "0.8.5", "0.8"), ("=0.48.0", "0.48.0", "0.49.1", "=0.49.1"),
+                ("~1.4", "1.4.2", "1.6.0", "~1.6"), ("0.3.1", "0.3.9", "1.0.0", "1.0.0"),
+                ("2", "1.4.0", "3.0.0", None), (">=1, <3", "1.4.0", "3.0.0", None), ("*", "1.4.0", "3.0.0", None)):
+            with self.subTest(asked):
+                self.assertEqual(cargo.raised(asked, installed, version), now)
+
+    def test_one_release_that_does_not_resolve_holds_back_no_other(self):
+        """reqwest's next release renamed a feature: raised with it, nothing
+        resolves; alone, rand does. A mirror's fix moves by itself, exactly."""
+        cargo = self.watch.ecosystems.ECOSYSTEMS["crates.io"]
+        self.rust()
+        ledger = self.repo / "crates/ledger/Cargo.toml"
+        plan = [{"package": name, "installed": old, "version": new, "paths": ["Cargo.lock"], "advisories": []}
+                for name, old, new in (("rand", "0.7.3", "0.8.5"), ("serde", "1.0.100", "2.0.0"))]
+
+        def run(argv, at, env, log):
+            asks = ledger.read_text()
+            if 'serde = "2"' in asks:
+                return 101
+            (at / "Cargo.lock").write_text(cargo_lock(rand="0.8.6" if 'rand = "0.8"' in asks else "0.7.3"))
+            return 0
+        with self.image(), patch.dict(os.environ, self.env), patch.object(cargo, "run", side_effect=run):
+            left = cargo.apply(self.repo, plan, {}, [], refresh=True)
+        self.assertEqual([i["package"] for i in left], ["serde"], "rand 0.8.6, out since the scan, is its planned release or later")
+        self.assertIn('rand = "0.8"\nserde = "1"\n', ledger.read_text())
+        ran = []
+        with self.image(), patch.dict(os.environ, self.env), patch.object(
+                cargo, "run", side_effect=lambda argv, at, env, log: ran.append(argv) or 0):
+            cargo.apply(self.repo, [{**plan[1], "version": "1.0.200"}], {}, [])
+        self.assertEqual(ran, [["cargo", "update", "--precise", "1.0.200", "-p", "serde@1.0.100"]])
+
+    def test_requirements_are_raised_wherever_the_repositorys_own_crates_write_them(self):
+        """The workspace's table, a crate's own line, a section of its own, a
+        renamed crate; never a vendored crate's, nor another workspace's."""
+        cargo = self.watch.ecosystems.ECOSYSTEMS["crates.io"]
+        self.rust()
+        asks = ('[package]\nname = "ledger"\n\n[dependencies]\nold = { version = "0.7", package = "rand" }\n'
+                'serde = { features = ["derive"], version = "1" }\n\n[target.\'cfg(unix)\'.dev-dependencies.rand]\n'
+                'version = "0.7.3"\n\n[features]\nrand = ["0.7"]\n')
+        self.project_more({
+            "Cargo.toml": '[workspace]\nmembers = ["crates/ledger"]\n[workspace.dependencies]\nrand = "0.7"\n'
+                          '[patch.crates-io]\nplaylet = { path = "vendor/playlet" }\n',
+            "crates/ledger/Cargo.toml": asks,
+            "vendor/playlet/Cargo.toml": '[package]\nname = "playlet"\n[dependencies]\nrand = "0.7"\n'})
+        self.assertEqual(cargo.written(self.repo), {"ledger": "crates/ledger/Cargo.toml"})
+        cargo.require(self.repo, "Cargo.lock", [{"package": "rand", "installed": "0.7.3", "version": "0.8.5"}])
+        self.assertEqual((self.repo / "crates/ledger/Cargo.toml").read_text(),
+                         asks.replace('"0.7", package', '"0.8", package').replace('"0.7.3"', '"0.8.5"'))
+        self.assertIn('[workspace.dependencies]\nrand = "0.8"\n', (self.repo / "Cargo.toml").read_text())
+        self.assertIn('rand = "0.7"', (self.repo / "vendor/playlet/Cargo.toml").read_text())
+
+    def project_more(self, files):
+        for name, text in files.items():
+            (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / name).write_text(text)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "more")
+
+    def test_every_workspace_of_the_repository_is_read_and_tested(self):
+        self.watch = load(untested=("fuzz",))
+        cargo = self.watch.ecosystems.ECOSYSTEMS["crates.io"]
+        self.rust()
+        other = '[[package]]\nname = "{0}"\nversion = "0.1.0"\ndependencies = [\n "rand",\n]\n\n' + locked("rand", "0.7.3")
+        self.project_more({"tool/Cargo.toml": '[package]\nname = "tool"\n', "tool/Cargo.lock": other.format("tool"),
+                           "tool/rust-toolchain.toml": toolchain("1.97.0"),
+                           "fuzz/Cargo.toml": '[package]\nname = "fuzz"\n', "fuzz/Cargo.lock": other.format("fuzz")})
+        self.assertEqual(cargo.dependencies(self.repo)[0]["rand", "0.7.3"], ["Cargo.lock", "fuzz/Cargo.lock", "tool/Cargo.lock"])
+        ran = []
+
+        def run(argv, at, env, log):
+            ran.append((str(Path(at).relative_to(self.repo)), " ".join(argv)))
+            log.append("test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured\n")
+            return 0
+        with self.image(), patch.dict(os.environ, self.env), patch.object(cargo, "run", side_effect=run):
+            results = cargo.test(self.repo, {}, [])
+        test = "cargo test --locked --offline --workspace --no-fail-fast"
+        self.assertEqual(ran, [(".", "cargo fetch --locked"), (".", test), ("tool", "cargo fetch --locked"),
+                               ("tool", "rustup toolchain install"), ("tool", test)])
+        self.assertEqual((results["tests"], results["command"]),
+                         (4, "cargo test --locked --workspace && cargo test --locked --workspace --manifest-path tool/Cargo.toml"))
+
+    def test_a_held_dependency_stays_below_a_release_and_every_report_says_so(self):
+        """In every ecosystem, by one rule; a fix past the hold waits too."""
+        why = "ledger's storage format needs it"
+        self.watch = load(held={"rand": {"below": "0.8.0", "why": why}, "smallvec": {"below": "1.6.1", "why": why},
+                                "rust": {"below": "1.99.0", "why": why}})
+        self.rust()
+        with self.registries(), patch.dict(RELEASES, {"rand": ["0.7.3", "0.7.9", "0.8.5"]}):
+            self.watch.scan()
+        ticket = json.loads((self.repo / "scan/payments.json").read_text())
+        self.assertEqual([(i["package"], i["version"]) for i in ticket["plan"]], [("rand", "0.7.9"), ("serde", "1.0.200")])
+        self.assertEqual(ticket["held"], [f"rand below 0.8.0 (newest 0.8.5) · {why}", f"rust below 1.99.0 (newest 1.99.0) · {why}",
+                                          f"smallvec below 1.6.1 (newest 1.13.2) · {why}"])
+        self.assertIn(f"- Held back: rand below 0.8.0 (newest 0.8.5) · {why}", (self.root / "summary").read_text())
+        subprocess.run(["rm", "-rf", str(self.repo / "scan")], check=True)
+        self.watch = load(held={"smalvec": {"below": "2.0.0", "why": why}})
+        with self.registries(), self.assertRaisesRegex(ValueError, "held: nothing here depends on smalvec"):
+            self.watch.scan()
+
+    def test_npm_moves_what_package_json_names_and_leaves_what_it_cannot(self):
+        npm, ran = self.watch.ecosystems.ECOSYSTEMS["npm"], []
+        self.project_more({"package.json": '{"dependencies": {"express": "^4.18.2"}, "devDependencies": {"jest": "29.0.0"}}'})
+        plan = [{"package": "express", "version": "5.0.0"}, {"package": "jest", "version": "30.0.0"}]
+        with patch.object(npm, "run", side_effect=lambda argv, *_: ran.append(" ".join(argv)) or int("jest" in argv[-1])):
+            self.assertEqual(npm.apply(self.repo, plan, {}, []), plan[1:])
+        self.assertEqual(ran, ["npm install --package-lock-only --ignore-scripts express@5.0.0",
+                               "npm install --package-lock-only --ignore-scripts --save-exact jest@30.0.0"])
+
+    def test_a_service_that_fails_is_asked_again(self):
+        eco = self.watch.ecosystems
+        for failures, code in ((2, 503), (1, None)):
+            answers = [HTTPError("u", code, "down", {}, None) if code else TimeoutError("slow")] * failures + [io.BytesIO(b"[]")]
+            with patch.object(eco, "urlopen", side_effect=answers), patch.object(eco.time, "sleep"):
+                self.assertEqual(eco.fetched("https://registry.test/x"), b"[]")
+        with patch.object(eco, "urlopen", side_effect=HTTPError("u", 404, "none", {}, None)) as asked:
+            self.assertIsNone(eco.fetched("https://registry.test/x"))
+            self.assertEqual(asked.call_count, 1)
+
+    def test_a_submodule_moves_to_its_newest_release_with_its_files(self):
+        """Read from its own repository by the scan alone; its files are in place
+        where the tests run, and its own Cargo workspace is not this one's."""
+        other = self.root / "module"
+        other.mkdir()
+        git(other, "init", "-q")
+        commits = {}
+        for release in ("0.1.2", "0.1.10"):
+            (other / "VERSION").write_text(release)
+            (other / "Cargo.lock").write_text(cargo_lock())
+            git(other, "add", "-A")
+            git(other, "commit", "-qm", release)
+            git(other, "-c", "tag.gpgSign=false", "tag", "-am", release, "v" + release)
+            commits[release] = subprocess.run(["git", "-C", str(other), "rev-parse", "HEAD"], capture_output=True,
+                                              text=True, check=True).stdout.strip()
+        git(other, "config", "uploadpack.allowAnySHA1InWant", "true")
+        self.rust()
+        url = "https://git.test/module"
+        (self.repo / ".gitmodules").write_text(f'[submodule "m"]\n\tpath = runtime/module\n\turl = {url}\n')
+        (self.repo / "Cargo.lock").write_text(cargo_lock(serde="1.0.200", smallvec="1.13.2", rand="0.8.5"))
+        for name in ("rust-toolchain.toml", "policy/rust-toolchain.toml"):
+            (self.repo / name).write_text(toolchain("1.99.0"))
+        git(self.repo, "add", "-A")
+        git(self.repo, "update-index", "--add", "--cacheinfo", f"160000,{commits['0.1.2']},runtime/module")
+        git(self.repo, "commit", "-qm", "a submodule")
+        self.env.update(GIT_CONFIG_GLOBAL=str(self.root / "gitconfig"))
+        (self.root / "gitconfig").write_text(f'[url "file://{other}"]\n\tinsteadOf = {url}\n')
+        cargo, passing = self.watch.ecosystems.ECOSYSTEMS["crates.io"], {
+            "exit": 0, "tests": 3, "failures": 0, "errors": 0, "skipped": 0, "failing": [], "reports": []}
+        seen = []
+
+        def test(work, env, log):
+            seen.append((work / "runtime/module/VERSION").read_text())
+            self.assertTrue((work / "runtime/module/Cargo.lock").is_file())
+            self.assertEqual(cargo.dependencies(work)[0]["serde", "1.0.200"], ["Cargo.lock"])
+            self.assertNotIn(("serde", "1.0.100"), cargo.dependencies(work)[0], "a submodule's lockfile is its own")
+            return passing
+        with self.registries(), self.image(), patch.object(cargo, "run", return_value=0), \
+                patch.object(cargo, "test", side_effect=test):
+            self.watch.scan()
+            ticket = json.loads((self.repo / "scan/payments.json").read_text())
+            self.assertEqual([(i["package"], i["version"], i["releases"]) for i in ticket["plan"]],
+                             [(url, commits["0.1.10"], ["0.1.2", "0.1.10"])])
+            self.watch.make_patch(ticket)
+            work, paths, moves = self.watch.candidate(ticket)
+            self.assertEqual(paths, ["runtime/module"])
+            self.assertEqual(moves, [{"package": url, "from": "0.1.2", "to": "0.1.10", "why": "planned"}])
+            self.watch.verify(ticket)
+            self.assertEqual(self.watch.apply_here(ticket), ["runtime/module"])
+        self.assertEqual(seen, ["0.1.10", "0.1.10"])
+        listed = subprocess.run(["git", "-C", str(self.repo), "ls-files", "-s", "runtime/module"], capture_output=True,
+                                text=True, check=True).stdout
+        self.assertIn(commits["0.1.10"], listed)
+
+    def test_cargos_versions_are_in_semvers_order(self):
         cargo = self.watch.ecosystems.ECOSYSTEMS["crates.io"]
         # Semver's order: a prerelease before its release; build metadata ignored.
         self.assertEqual([cargo.compare(*pair) for pair in (("1.0.0-alpha.2", "1.0.0"), ("1.0.0-alpha.2", "1.0.0-alpha.10"),
                                                             ("1.0.0+b1", "1.0.0+b2"), ("1.0.10", "1.0.9"))],
                          [-1, -1, 0, 1])
 
-    def test_a_mechanical_plan_reaches_no_model(self):
+    def test_a_model_is_asked_only_where_the_tests_fail(self):
+        for outcome in (0, 101):
+            with self.subTest(outcome):
+                self.setUp()
+                self.mechanical(outcome)
+
+    def mechanical(self, outcome):
         ticket = self.test_a_rust_target_reads_its_lockfile_and_its_toolchain()
         cargo = self.watch.ecosystems.ECOSYSTEMS["crates.io"]
         real, calls = subprocess.run, []
 
         def run(argv, *args, **kwargs):
             calls.append([str(a) for a in argv])
-            return real(argv, *args, **kwargs)
+            return subprocess.CompletedProcess(argv, 0) if argv[0] == "sh" else real(argv, *args, **kwargs)
 
-        def moved(work, plan, env, log):
-            (work / "Cargo.lock").write_text(cargo_lock(serde="1.0.200", smallvec="1.6.1"))
+        def moved(work, plan, env, log, refresh):
+            self.assertTrue(refresh)
+            (work / "Cargo.lock").write_text(cargo_lock(serde="1.0.200", smallvec="1.6.1", rand="0.8.5"))
             return []
-        with self.registries(), patch.object(cargo, "apply", side_effect=moved), \
-                patch.object(self.watch.subprocess, "run", side_effect=run):
+
+        def test(work, env, log):
+            log.append("error[E0425]: no function `thread_rng`")
+            return {"exit": outcome, "tests": 3, "failures": 0, "errors": 0, "skipped": 0, "failing": [], "reports": []}
+        with self.registries(), self.image(), patch.object(cargo, "apply", side_effect=moved), \
+                patch.object(cargo, "test", side_effect=test), patch.object(self.watch.subprocess, "run", side_effect=run):
             self.watch.make_patch(ticket)
-        self.assertFalse([c for c in calls if any("opencode" in a for a in c)])
+        asked = [c for c in calls if any("opencode" in a for a in c)]
+        self.assertEqual(len(asked), 1 if outcome else 0)
+        if asked:
+            prompt = next(a for a in asked[0] if a.startswith("Apply this update plan"))
+            self.assertIn("no function `thread_rng`", prompt)
+            self.assertIn('["rand", "0.7.3 \\u2192 0.8.5"]', prompt)
         changes = (self.repo / "proposal/changes.md").read_text()
         self.assertIn("Made without a model:", changes)
         self.assertIn("- `smallvec` 1.6.0 → 1.6.1", changes)
@@ -821,6 +1033,8 @@ class Watch(unittest.TestCase):
         cargo = self.watch.ecosystems.ECOSYSTEMS["crates.io"]
         work, image = self.root / "ws", str(self.root / "opt-rust")
         work.mkdir()
+        (work / "Cargo.toml").write_text('[package]\nname = "ledger"\n')
+        (work / "Cargo.lock").write_text(cargo_lock())
         passing = "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
         for channel, runs in (
                 ("1.98.1", [("cargo fetch --locked", image, "1.98.1-x86_64-unknown-linux-gnu"),
@@ -868,13 +1082,15 @@ class Watch(unittest.TestCase):
         self.watch = load(untested=("ledger",))
         ticket = self.serde_ticket()
         cargo = self.watch.ecosystems.ECOSYSTEMS["crates.io"]
+        self.project_more({"crates/gui/Cargo.toml": '[package]\nname = "gui"\n', "Cargo.lock": serde_lock(
+            extra='[[package]]\nname = "gui"\nversion = "0.1.0"\n')})
         ran = []
         with self.image(), patch.dict(os.environ, self.env), patch.object(
                 cargo, "run", side_effect=lambda argv, at, env, log: ran.append(" ".join(argv)) or log.append("") or 0):
-            cargo.test(self.repo, {}, [])
+            said = cargo.test(self.repo, {}, [])["command"]
         self.assertEqual(ran[-1], "cargo test --locked --offline --workspace --no-fail-fast --exclude ledger")
+        self.assertEqual(said, "cargo test --locked --workspace --exclude ledger")
         body = self.proposed(ticket)
-        self.assertIn("`cargo test --locked --workspace --exclude ledger` exited 0. Tests: 3", body)
         self.assertIn("\n\n**Not tested:** `ledger`, which this repository's update workflow leaves out.\n\n", body)
 
     def test_an_untested_package_must_be_the_workspaces_own(self):
@@ -894,7 +1110,7 @@ class Watch(unittest.TestCase):
             self.watch.scan()
 
     def test_a_current_target_says_so(self):
-        self.project({"Cargo.toml": '[workspace]\n', "Cargo.lock": cargo_lock(serde="1.0.200", smallvec="1.13.2"),
+        self.project({"Cargo.toml": '[workspace]\n', "Cargo.lock": cargo_lock(serde="1.0.200", smallvec="1.13.2", rand="0.8.5"),
                       "rust-toolchain.toml": toolchain("1.99.0")})
         with self.registries():
             self.watch.scan()

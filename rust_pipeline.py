@@ -104,7 +104,7 @@ def reference(workflow=WORKFLOW):
 
 
 def write(directory, commits, slug=SLUG):
-    """`commits`, as published() names them, made in a new Git repository at
+    """`commits`, as pipeline() names them, made in a new Git repository at
     `directory`: each tagged `slug`-COMMIT, main at the last. Refused if Git
     names one other than its content does."""
     root = Path(directory)

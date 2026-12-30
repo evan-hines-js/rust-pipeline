@@ -68,7 +68,13 @@ If your Helm chart lives in the same repository as your code, set `chart` to its
 
 ## Daily dependency updates
 
-Once a day, the update watch compares your dependencies with [OSV](https://osv.dev)'s advisories and with newer releases, and opens one pull request with the updates. Package tools make the changes they can. Your AI provider only fixes code that a new version breaks, and reviews the result. When there is nothing to update, no AI runs.
+Once a day, the update watch compares your dependencies with [OSV](https://osv.dev)'s advisories and with newer releases, and opens one pull request that brings everything up to date:
+
+- **What you depend on** moves to its newest release, major versions included.
+- **What that pulls in** follows, as far as your dependencies allow.
+- **Your Rust toolchain and Git submodules** move to their newest release too.
+
+Every lockfile in the repository is covered. Scripts make the changes. Your AI provider is asked only when your tests then fail, or a new version needs your code or its features changed, and it reviews the result. When there is nothing to update, no AI runs.
 
 Each pull request has passed your own tests. Without a passing test run, none is opened. While one is open for the same updates, it is left alone.
 
@@ -99,10 +105,18 @@ Its inputs, all optional:
 | Input | Value |
 | --- | --- |
 | `untested` | Packages of a Cargo workspace to leave out of the tests, such as `'["needs-root"]'`. The pull request names them |
+| `held` | Dependencies to keep below a release for now, and why. Every report and pull request lists them |
 | `maven-repository` | Your mirror of Maven Central |
 | `kind` | `mirrors` for a repository that runs Brokkr's [mirror sync](https://github.com/evan-hines-js/brokkr/tree/main/examples/mirrors). It then patches each mirror whose entry in `mirrors.json` has `watch`, for advisories only |
 | `trees` | Pinned source trees your build reads beside the repository. `watch.py` describes the format |
 | `findings`, `checked` | What your own checks found, for the update to repair |
+
+For example, to keep one dependency back:
+
+```yaml
+    with:
+      held: '{"reqwest": {"below": "0.13.0", "why": "our proxy needs the old TLS setup"}}'
+```
 
 Set these for the repository:
 
