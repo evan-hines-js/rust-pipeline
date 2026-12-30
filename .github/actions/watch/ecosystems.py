@@ -751,15 +751,18 @@ class Cargo(Ecosystem):
     def test(self, work, env, log):
         """In each workspace, everything its lockfile names fetched by the
         image's cargo, then its tests, offline, on the toolchain it pins, but
-        for the packages left out. One whose every crate is left out is not built."""
+        for the packages left out. One whose every crate is left out is not
+        built, whatever crates of another workspace it uses by path."""
         work, written = Path(work), self.written(work)
         total = {"exit": 0, "tests": 0, "failures": 0, "errors": 0, "skipped": 0, "failing": [], "reports": []}
-        commands = []
-        for lock in own_files(work, "Cargo.lock"):
+        commands, locks = [], own_files(work, "Cargo.lock")
+        folders = {(work / lock).parent for lock in locks}
+        for lock in locks:
             at = (work / lock).parent
             own = {p["name"] for p in self.packages(work / lock) if not p["source"]} & set(written)
             left_out = [arg for name in self.untested if name in own for arg in ("--exclude", name)]
-            if own and own <= set(self.untested):
+            members = {name for name in own if at == next(up for up in (work / written[name]).parents if up in folders | {work})}
+            if members and members <= set(self.untested):
                 continue
             place = [] if lock == "Cargo.lock" else ["--manifest-path", str(Path(lock).parent / "Cargo.toml")]
             commands.append(" ".join([self.test_command, *place, *left_out]))

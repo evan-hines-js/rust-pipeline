@@ -1253,6 +1253,19 @@ class Watch(unittest.TestCase):
         self.assertEqual(cargo.test_command, "cargo test --locked --workspace")
         self.assertIsNone(self.watch.ecosystems.ECOSYSTEMS["Rust"].test_command, "the toolchain has Cargo's tests")
 
+    def test_a_workspace_left_out_whole_is_not_built_though_it_uses_another_ones_crate(self):
+        """Its lockfile names that crate too, and Cargo would have nothing to build."""
+        self.watch = load(untested=("kernel",))
+        cargo = self.watch.CARGO
+        self.rust()
+        self.project_more({"kernel/Cargo.toml": '[package]\nname = "kernel"\n[dependencies]\nshared = { path = "../shared" }\n',
+                           "shared/Cargo.toml": '[package]\nname = "shared"\n',
+                           "kernel/Cargo.lock": '[[package]]\nname = "kernel"\nversion = "0.1.0"\n\n'
+                                                '[[package]]\nname = "shared"\nversion = "0.1.0"\n'})
+        with self.image(), patch.dict(os.environ, self.env), patch.object(
+                cargo, "run", side_effect=lambda argv, at, env, log: log.append("") or 0):
+            self.assertEqual(cargo.test(self.repo, {}, [])["command"], "cargo test --locked --workspace")
+
     def test_a_workspace_may_leave_packages_out_of_its_tests(self):
         """Said by the caller, left out of the one test command, which the
         model is given too, and named in the pull request."""
