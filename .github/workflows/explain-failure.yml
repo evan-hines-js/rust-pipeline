@@ -1,0 +1,95 @@
+# Failure explanations: a pull request's run that fails gets one comment on
+# the pull request saying what failed, the likely cause and a fix, written by
+# opencode on the caller's AI provider from the failed jobs' logs. A later
+# failing run updates that comment in place. Informative only: this job never
+# fails its run. With no AI provider configured, it says so and posts nothing.
+#
+# A pipeline calls it as its last job, after every other; calling it is the
+# one way to turn it on. A caller that runs it on a passing run too
+# (`!cancelled()` in place of `failure()`) has the comment deleted then, or
+# marked resolved where it has replies.
+#
+#   explain:
+#     needs: [<every other job>]
+#     if: failure() && github.event_name == 'pull_request'
+#     permissions:
+#       actions: read
+#       contents: read
+#     uses: PIPELINES/rust/.github/workflows/explain-failure.yml@<commit>
+#     secrets:
+#       AI_API_KEY: ${{ secrets.AI_API_KEY }}
+#
+# The caller's repository names its AI provider, any OpenAI-compatible chat
+# endpoint, with the variables AI_BASE_URL and AI_MODEL and the secret
+# AI_API_KEY, and its agent pool with AGENT_POOL, whose sandbox lets Python
+# read this run's jobs and logs from Brokkr and comment on the pull request,
+# and only opencode reach the provider. Each step holds only its own
+# credential: reading uses the job's own API (its `actions: read`, this run
+# alone), asking the provider's key, posting the job's read-only repository
+# token, which Bitbucket lets comment.
+#
+# Its outputs say what failed, as the model judged it: failure_kind (app,
+# platform or unknown), failure_headline (one masked line), failure_report
+# (empty: it uploads no HTML report) and ai_model (empty with no provider).
+# The explanation is also its step summary.
+#
+# What reaches the AI provider: the failed jobs' names and conclusions, their
+# failed steps' names, and the end of each failed job's log (at most 300
+# lines), redacted. Nothing, where AI_BASE_URL or AI_API_KEY is unset.
+name: Failure explanation
+on:
+  workflow_call:
+    secrets:
+      AI_API_KEY:
+        description: The AI provider's key
+        required: false
+    outputs:
+      failure_kind:
+        description: app, platform or unknown, as the model judged the failure
+        value: ${{ jobs.explain.outputs.failure_kind }}
+      failure_headline:
+        description: The failure in one line of at most 200 characters, masked
+        value: ${{ jobs.explain.outputs.failure_headline }}
+      failure_report:
+        description: The HTML report uploaded, as artifact/file; empty, as none is
+        value: ${{ jobs.explain.outputs.failure_report }}
+      ai_model:
+        description: The model asked (AI_MODEL); empty when no AI provider is configured
+        value: ${{ jobs.explain.outputs.ai_model }}
+permissions:
+  actions: read
+  contents: read
+jobs:
+  explain:
+    runs-on: ${{ vars.AGENT_POOL }}
+    timeout-minutes: 10
+    continue-on-error: true
+    outputs:
+      failure_kind: ${{ steps.post.outputs.failure_kind }}
+      failure_headline: ${{ steps.post.outputs.failure_headline }}
+      failure_report: ${{ steps.post.outputs.failure_report }}
+      ai_model: ${{ steps.post.outputs.ai_model }}
+    steps:
+      - name: Read the failed jobs' logs
+        id: read
+        uses: PIPELINES/rust/.github/actions/explain@0000000000000000000000000000000000000000 # this pipeline's actions
+        with:
+          do: read
+      - name: Explain them with opencode on the AI provider
+        if: steps.read.outputs.failed == 'true'
+        uses: PIPELINES/rust/.github/actions/explain@0000000000000000000000000000000000000000 # this pipeline's actions
+        with:
+          do: ask
+        env:
+          AI_BASE_URL: ${{ vars.AI_BASE_URL }}
+          AI_MODEL: ${{ vars.AI_MODEL }}
+          AI_API_KEY: ${{ secrets.AI_API_KEY }}
+      - name: Post, update or resolve the pull request's explanation
+        # Also the job's outputs, and the explanation as its step summary.
+        id: post
+        uses: PIPELINES/rust/.github/actions/explain@0000000000000000000000000000000000000000 # this pipeline's actions
+        with:
+          do: post
+        env:
+          AI_MODEL: ${{ vars.AI_MODEL }}
+          REPOSITORY_HOST_URL: ${{ vars.REPOSITORY_HOST_URL }}

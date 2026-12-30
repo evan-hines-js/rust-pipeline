@@ -3,24 +3,22 @@ its content alone.
 
 A caller pins the pipeline by commit, so the commit has to be known before
 anything is pushed. A version is two commits with no parent and a fixed
-author and date: the actions, then the workflow, whose references to its
+author and date: the actions, then the workflows, whose references to their
 actions (`@000...0` in the source) name the first. The same source makes the
 same two commits anywhere.
 
   pipeline()    [(message, {path: bytes}, commit)]: the actions, with the
                 scripts they run copied beside each action.yml, then the
-                workflow
+                workflows
   shared()      the scripts alone, at the paths the signing and verifying
                 actions read them from, for another set of actions that signs
                 or verifies on Brokkr
-  published()   the same two commits for any other reusable workflow and its
-                actions
   write()       a version as commits of a local Git repository, tagged
 
-The workflow and its actions name each other as PIPELINES/rust, the
+The workflows and actions name each other as PIPELINES/rust, the
 repository Brokkr's action source serves them from.
 
-Usage: python3 -B rust_pipeline.py pin        print the reference callers pin
+Usage: python3 -B rust_pipeline.py pin        print the references callers pin
        python3 -B rust_pipeline.py write DIR  make DIR a Git repository
                                               holding the version, tagged
                                               rust-COMMIT, main at it: push
@@ -34,14 +32,20 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE / "scripts"
-# Where it is published, and its reusable workflow.
+# Where it is published, and its reusable workflows.
 KEY, SLUG = "PIPELINES", "rust"
 WORKFLOW = ".github/workflows/rust.yml"
+WATCH = ".github/workflows/update-watch.yml"
+REVIEW = ".github/workflows/code-review.yml"
+EXPLAIN = ".github/workflows/explain-failure.yml"
+WORKFLOWS = (WORKFLOW, WATCH, REVIEW, EXPLAIN)
 # The scripts any signing or verifying action runs, each beside its action.yml.
 SHARED = {".github/actions/provenance/predicate.py": "predicate.py",
           ".github/actions/provenance/attach.sh": "attach.sh",
           ".github/actions/sign/sigstore.py": "sigstore.py",
           ".github/actions/verify/sigstore.py": "sigstore.py"}
+# The two commits' messages.
+NAME, ACTIONS = "The Rust pipeline", "The Rust pipeline's actions"
 # How a workflow names its own actions in source: replaced by their commit.
 UNPUBLISHED = "0" * 40
 AUTHOR = ("Brokkr pipelines", "pipelines@noreply.invalid", "1767225600 +0000")
@@ -75,33 +79,28 @@ def commit_id(files, message):
                                  f"committer {name} <{email}> {date}\n\n{message}\n").encode())
 
 
-def published(source, workflow, name, extra):
-    """A shared workflow as published: [(message, files, commit)], its
-    actions first (with `extra`, {path: bytes} copied in from elsewhere),
-    then its workflow naming them by that first commit."""
-    actions = {str(p.relative_to(source)): p.read_bytes() for p in sorted((source / ".github/actions").rglob("*"))
-               if p.is_file() and "__pycache__" not in p.parts}
-    actions.update(extra)
-    first = commit_id(actions, f"{name}'s actions")
-    text = (source / workflow).read_bytes().replace(UNPUBLISHED.encode(), first.encode())
-    files = {**actions, workflow: text}
-    return [(f"{name}'s actions", actions, first), (name, files, commit_id(files, name))]
-
-
 def shared():
     """{path in an actions repository: bytes} of the scripts in SHARED."""
     return {path: (SCRIPTS / name).read_bytes() for path, name in SHARED.items()}
 
 
 def pipeline():
-    """This pipeline as published."""
-    return published(HERE, WORKFLOW, "The Rust pipeline", {
-        **shared(), ".github/actions/deploy/deploy.sh": (SCRIPTS / "deploy.sh").read_bytes()})
+    """This pipeline as published: [(message, files, commit)], its actions
+    first, with the scripts they run beside them, then its workflows naming
+    the actions by that first commit."""
+    actions = {str(p.relative_to(HERE)): p.read_bytes() for p in sorted((HERE / ".github/actions").rglob("*"))
+               if p.is_file() and "__pycache__" not in p.parts}
+    actions.update(shared())
+    actions[".github/actions/deploy/deploy.sh"] = (SCRIPTS / "deploy.sh").read_bytes()
+    first = commit_id(actions, ACTIONS)
+    files = {**actions, **{path: (HERE / path).read_bytes().replace(UNPUBLISHED.encode(), first.encode())
+                           for path in WORKFLOWS}}
+    return [(ACTIONS, actions, first), (NAME, files, commit_id(files, NAME))]
 
 
-def reference(commit=None):
-    """What a caller's `uses:` names: this version of the workflow."""
-    return f"{KEY}/{SLUG}/{WORKFLOW}@{commit or pipeline()[-1][2]}"
+def reference(workflow=WORKFLOW):
+    """What a caller's `uses:` names: this version of `workflow`."""
+    return f"{KEY}/{SLUG}/{workflow}@{pipeline()[-1][2]}"
 
 
 def write(directory, commits, slug=SLUG):
@@ -132,7 +131,7 @@ def write(directory, commits, slug=SLUG):
 
 def main(argv):
     if argv == ["pin"]:
-        return print(reference())
+        return print("\n".join(map(reference, WORKFLOWS)))
     if len(argv) == 2 and argv[0] == "write":
         target = Path(argv[1])
         target.mkdir(parents=True, exist_ok=True)

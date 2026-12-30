@@ -1,6 +1,26 @@
 # The Rust pipeline
 
-A reusable GitHub Actions workflow for Rust projects. It tests, scans, signs and deploys your project, and runs on [Brokkr](https://github.com/evan-hines-js/brokkr), a self-hosted CI server.
+Reusable GitHub Actions workflows that build and look after your projects, for [Brokkr](https://github.com/evan-hines-js/brokkr), a self-hosted CI server.
+
+| Workflow | What it does |
+| --- | --- |
+| [`rust.yml`](#build-test-and-ship) | Tests, scans, signs and deploys a Rust project |
+| [`update-watch.yml`](#daily-dependency-updates) | Opens one tested pull request a day with your dependency updates, for Cargo, Maven, npm and pip |
+| [`code-review.yml`](#ai-code-review) | Reviews each pull request with your AI provider |
+| [`explain-failure.yml`](#failure-explanations) | Comments on a pull request whose run failed, with the likely cause and a fix |
+
+## Publish it
+
+Publish the pipeline to the Git server Brokkr loads actions from. The repository has to be called `PIPELINES/rust`:
+
+```sh
+python3 -B rust_pipeline.py write /tmp/rust-pipeline
+git -C /tmp/rust-pipeline push --tags https://git.example.com/scm/pipelines/rust.git main
+```
+
+Publishing the same source always produces the same commit. `python3 -B rust_pipeline.py pin` prints the exact references your workflows use.
+
+## Build, test and ship
 
 | Job | What it does |
 | --- | --- |
@@ -14,31 +34,21 @@ A reusable GitHub Actions workflow for Rust projects. It tests, scans, signs and
 
 Pull requests stop after the image is built and scanned. Nothing is pushed or deployed.
 
-## Getting started
+Call it from your workflow:
 
-1. Publish the pipeline to the Git server Brokkr loads actions from. The repository has to be called `PIPELINES/rust`:
-
-   ```sh
-   python3 -B rust_pipeline.py write /tmp/rust-pipeline
-   git -C /tmp/rust-pipeline push --tags https://git.example.com/scm/pipelines/rust.git main
-   ```
-
-   Publishing the same source always produces the same commit.
-2. Call it from your workflow. `python3 -B rust_pipeline.py pin` prints the exact reference to use:
-
-   ```yaml
-   jobs:
-     build:
-       permissions:
-         contents: read
-         id-token: write
-         attestations: write
-       uses: PIPELINES/rust/.github/workflows/rust.yml@<commit>
-       with:
-         dockerfile: Dockerfile
-         image: team/product
-         workflow: .github/workflows/release.yml
-   ```
+```yaml
+jobs:
+  build:
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    uses: PIPELINES/rust/.github/workflows/rust.yml@<commit>
+    with:
+      dockerfile: Dockerfile
+      image: team/product
+      workflow: .github/workflows/release.yml
+```
 
 See `.github/workflows/rust.yml` for all the inputs.
 
@@ -48,13 +58,117 @@ If your Helm chart lives in the same repository as your code, set `chart` to its
 
 `DEPLOYMENT_FILE`, the file that names the image, has to be outside the chart's directory.
 
-## Requirements
+### What it needs
 
 - Runners labeled `brokkr-build`, with rootless Buildah. Browser tests run on runners labeled `browser`.
 - The variables `REGISTRY`, `BROKKR_ORIGIN` and `BROKKR_ORG`.
 - To deploy: the variables `DEPLOYMENT_REPOSITORY` and `DEPLOYMENT_FILE`, and the secret `DEPLOYMENT_TOKEN`.
 - To update a running Kubernetes Deployment directly (`rollout`): the variables `KUBE_SERVER`, `KUBE_CA` and `KUBE_NAMESPACE`, and the secret `KUBE_TOKEN`.
 - The third-party actions the pipeline uses, such as `actions/checkout` and `sigstore/cosign-installer`, available from the same Git server.
+
+## Daily dependency updates
+
+Once a day, the update watch compares your dependencies with [OSV](https://osv.dev)'s advisories and with newer releases, and opens one pull request with the updates. Package tools make the changes they can. Your AI provider only fixes code that a new version breaks, and reviews the result. When there is nothing to update, no AI runs.
+
+Each pull request has passed your own tests. Without a passing test run, none is opened. While one is open for the same updates, it is left alone.
+
+```yaml
+name: Update watch
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch: {}
+permissions:
+  contents: read
+jobs:
+  update:
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+      pull-requests: write
+    uses: PIPELINES/rust/.github/workflows/update-watch.yml@<commit>
+    secrets:
+      AI_API_KEY: ${{ secrets.AI_API_KEY }}
+      WATCH_READ_TOKEN: ${{ secrets.WATCH_READ_TOKEN }}
+      WATCH_WRITE_TOKEN: ${{ secrets.WATCH_WRITE_TOKEN }}
+```
+
+Its inputs, all optional:
+
+| Input | Value |
+| --- | --- |
+| `untested` | Packages of a Cargo workspace to leave out of the tests, such as `'["needs-root"]'`. The pull request names them |
+| `maven-repository` | Your mirror of Maven Central |
+| `kind` | `mirrors` for a repository that runs Brokkr's [mirror sync](https://github.com/evan-hines-js/brokkr/tree/main/examples/mirrors). It then patches each mirror whose entry in `mirrors.json` has `watch`, for advisories only |
+| `trees` | Pinned source trees your build reads beside the repository. `watch.py` describes the format |
+| `findings`, `checked` | What your own checks found, for the update to repair |
+
+Set these for the repository:
+
+| Name | Kind | Value |
+| --- | --- | --- |
+| `WATCH_POOL` | variable | The runner label for the jobs that hold a repository token. Where it isn't set, nothing runs |
+| `AGENT_POOL` | variable | The runner label of your sandbox pool, where the project's code runs |
+| `WATCH_ORG` | variable | Your organization's name on Brokkr |
+| `BROKKR_ORIGIN` | variable | Brokkr's address |
+| `REPOSITORY_HOST_URL` | variable | Your Bitbucket's Git address, or `https://github.com` |
+| `BITBUCKET_PUBLIC` | variable | Your Bitbucket's address in a browser. Not needed for GitHub |
+| `AI_BASE_URL`, `AI_MODEL` | variables | Your AI provider's OpenAI-compatible endpoint, and the model |
+| `AI_API_KEY` | secret | The provider's key |
+| `WATCH_READ_TOKEN` | secret | For GitHub or a mirror sync: a token that can read the repositories |
+
+Then create the environment `automation`, limited to the default branch, with the secret `WATCH_WRITE_TOKEN`: a token that can push a branch and open a pull request.
+
+| Job | Runs the project's code | Holds |
+| --- | --- | --- |
+| `scan` | No | The token that reads |
+| `patch` | Yes, in a sandbox | The AI provider's key |
+| `verify` | Yes, in a sandbox | Nothing |
+| `review` | No | The AI provider's key |
+| `publish` | No | The token that pushes |
+
+In the sandbox pool's policy, allow each package tool to reach its registry, and `opencode` to reach your AI provider. Every run leaves the artifact `dependency-check`, with what it found.
+
+## AI code review
+
+One summary comment on each pull request, and a comment on each line the review has something to say about. It posts to Bitbucket.
+
+```yaml
+name: Code review
+on:
+  pull_request:
+    types: [opened, synchronize]
+permissions:
+  contents: read
+jobs:
+  review:
+    uses: PIPELINES/rust/.github/workflows/code-review.yml@<commit>
+    secrets:
+      AI_API_KEY: ${{ secrets.AI_API_KEY }}
+```
+
+It needs `AGENT_POOL`, `REPOSITORY_HOST_URL` and the `AI_` settings above. The step that runs the model holds its key and no repository token. The step that posts holds the job's token and no key.
+
+## Failure explanations
+
+When a pull request's run fails, this reads the end of each failed job's log, asks your AI provider what went wrong, and posts one comment. A later failure updates that comment. It never fails the run that calls it.
+
+Add it as the last job of a workflow, after every other job:
+
+```yaml
+  explain:
+    needs: [build, test]
+    if: failure() && github.event_name == 'pull_request'
+    permissions:
+      actions: read
+      contents: read
+    uses: PIPELINES/rust/.github/workflows/explain-failure.yml@<commit>
+    secrets:
+      AI_API_KEY: ${{ secrets.AI_API_KEY }}
+```
+
+It needs the same settings as the code review. The failed jobs' names, their failed steps, and at most 300 lines of each log go to the provider. Tokens and passwords are masked first.
 
 ## Scripts
 

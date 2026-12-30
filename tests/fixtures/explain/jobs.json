@@ -1,0 +1,20 @@
+{
+  "total_count": 3,
+  "jobs": [
+    {"id": 911, "run_id": 4242, "run_attempt": 1, "workflow_name": "Pull request scan", "name": "scan",
+     "status": "completed", "conclusion": "failure", "started_at": "2026-12-13T10:00:01Z",
+     "completed_at": "2026-12-13T10:03:40Z", "html_url": "https://brokkr.example.test/#/public/run/r-1",
+     "runner_name": "java-build-x1", "labels": ["java-build"],
+     "steps": [
+       {"name": "Set up job", "status": "completed", "conclusion": "success", "number": 1},
+       {"name": "Install Trivy", "status": "completed", "conclusion": "success", "number": 2},
+       {"name": "Fail on high or critical findings", "status": "completed", "conclusion": "failure", "number": 3},
+       {"name": "Complete job", "status": "completed", "conclusion": "success", "number": 4}]},
+    {"id": 913, "run_id": 4242, "run_attempt": 1, "workflow_name": "Pull request scan", "name": "lint",
+     "status": "completed", "conclusion": "success", "html_url": "https://brokkr.example.test/#/public/run/r-1",
+     "steps": []},
+    {"id": 915, "run_id": 4242, "run_attempt": 1, "workflow_name": "Pull request scan", "name": "explain / explain",
+     "status": "in_progress", "conclusion": null, "html_url": "https://brokkr.example.test/#/public/run/r-1",
+     "steps": []}
+  ]
+}

@@ -1,0 +1,308 @@
+# The update watch: once a day, a caller's dependencies compared with OSV's
+# advisories and with newer releases, and one tested, reviewed pull request
+# with the updates. One scan, one sandboxed patch, its tests in a sandbox
+# holding no credential, a review in another, one publisher; actions/watch's
+# watch.py says what each does, and how a mirror's delivery differs from an
+# application's. Where the variable WATCH_POOL is not set, as on GitHub beside
+# Brokkr, nothing runs.
+# For a repository on GitHub, github.token grants nothing: its jobs read with
+# WATCH_READ_TOKEN and publish with WATCH_WRITE_TOKEN.
+#
+# Its contract, what anyone reads from a run, and kept stable: an
+# application's run whose scan gave a status leaves the artifact
+# dependency-check, one file dependency-check.json holding {"status":
+# proposed, current, needs_review (findings no release fixes), credential (a
+# check found one in the source) or unsupported, "pull": the number of the
+# pull request proposing the update, or null} (watch.py record).
+name: Update watch
+on:
+  workflow_call:
+    inputs:
+      kind:
+        description: What the caller is, app (an application or library) or mirrors (a mirror sync, with its sync.py)
+        type: string
+        default: app
+      trees:
+        description: Pinned trees an application's build reads beside its own, a JSON list of {path, tree, ref} (watch.py)
+        type: string
+        default: "[]"
+      untested:
+        description: Packages of a Cargo workspace its tests leave out, a JSON list; the pull request names them
+        type: string
+        default: "[]"
+      maven-repository:
+        description: Where Maven artifacts come from, the one address the sandbox needs for them
+        type: string
+        default: https://repo.maven.apache.org/maven2
+      findings:
+        description: What the caller's own checks found, findings by check as JSON, for the plan to repair
+        type: string
+        default: "{}"
+      checked:
+        description: The caller's ledger rows of those checks as JSON; the triage output answers those repaired
+        type: string
+        default: "{}"
+    secrets:
+      AI_API_KEY:
+        description: The AI provider's key
+        required: false
+      WATCH_READ_TOKEN:
+        description: Reads the repository on GitHub, or a mirror sync's mirrors
+        required: false
+      WATCH_WRITE_TOKEN:
+        description: Pushes the branch and opens the pull request (the environment automation's secret)
+        required: false
+    outputs:
+      triage:
+        description: The outcome in full as JSON, for whoever keeps a ledger of checks
+        value: ${{ jobs.outcome.outputs.triage }}
+
+permissions:
+  contents: read
+
+env:
+  WATCH_KIND: ${{ inputs.kind }}
+  WATCH_TREES: ${{ inputs.trees }}
+  WATCH_UNTESTED: ${{ inputs.untested }}
+  MAVEN_REPOSITORY: ${{ inputs.maven-repository }}
+
+jobs:
+  scan:
+    if: vars.WATCH_POOL != '' && github.ref_name == (github.event.repository.default_branch || 'main')
+    runs-on: ${{ vars.WATCH_POOL }}
+    timeout-minutes: 30
+    permissions:
+      # upload-sarif reads its run and workflow, which a private
+      # repository's token may only with actions: read, as on GitHub.
+      actions: read
+      contents: read
+      security-events: write
+      # Whether a pull request already proposes a plan: Brokkr's API, as the job.
+      pull-requests: read
+    outputs:
+      status: ${{ steps.scan.outputs.status }}
+      tickets: ${{ steps.scan.outputs.tickets }}
+      pulls: ${{ steps.scan.outputs.pulls }}
+      checks: ${{ steps.scan.outputs.checks }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false, token: "${{ vars.REPOSITORY_HOST_URL == 'https://github.com' && secrets.WATCH_READ_TOKEN || github.token }}"}
+      - name: Compare what each target uses with OSV and its newer releases
+        id: scan
+        env:
+          MIRROR_GIT: ${{ vars.MIRROR_GIT }}
+          WATCH_READ_TOKEN: ${{ secrets.WATCH_READ_TOKEN }}
+          REPOSITORY_HOST_URL: ${{ vars.REPOSITORY_HOST_URL }}
+          GITHUB_TOKEN: ${{ vars.REPOSITORY_HOST_URL == 'https://github.com' && secrets.WATCH_READ_TOKEN || github.token }}
+          FINDINGS: ${{ inputs.findings }}
+        uses: PIPELINES/rust/.github/actions/watch@0000000000000000000000000000000000000000 # this pipeline's actions
+        with:
+          command: scan
+      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        if: vars.REPOSITORY_HOST_URL != 'https://github.com'
+        with:
+          sarif_file: findings.sarif
+      - uses: actions/upload-artifact@v7
+        if: steps.scan.outputs.tickets != '[]'
+        with:
+          name: attempt-${{ github.run_attempt }}-scanned
+          path: scan/
+          if-no-files-found: error
+  patch:
+    # A Playlet sandbox: the model's key, the scanned tree and the package
+    # registries; no repository credential. A lockfile move or a toolchain
+    # pin is made by the ecosystem's own tool; only what needs code, by the model.
+    needs: scan
+    if: needs.scan.result == 'success' && needs.scan.outputs.tickets != '[]'
+    runs-on: ${{ vars.AGENT_POOL }}
+    strategy:
+      fail-fast: false
+      matrix:
+        ticket: ${{ fromJSON(needs.scan.outputs.tickets) }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: attempt-${{ github.run_attempt }}-scanned
+          path: scan
+      - name: Apply the plan with the AI provider
+        env:
+          AI_BASE_URL: ${{ vars.AI_BASE_URL }}
+          AI_MODEL: ${{ vars.AI_MODEL }}
+          AI_API_KEY: ${{ secrets.AI_API_KEY }}
+        uses: PIPELINES/rust/.github/actions/watch@0000000000000000000000000000000000000000 # this pipeline's actions
+        with:
+          command: patch
+          target: ${{ matrix.ticket }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: attempt-${{ github.run_attempt }}-candidate-${{ matrix.ticket }}
+          path: proposal/
+          if-no-files-found: error
+  verify:
+    # A fresh sandbox with no credential at all: the patch applied to the
+    # scanned tree and tested with the project's own tests, which run the
+    # patch's code (every build script, the updated crate's among them). So
+    # nothing that holds a credential runs here, and what it uploads (the
+    # results, their log and JUnit reports) is data: the review takes the
+    # patch from the patch job, and it and the publisher run only when this
+    # job succeeded.
+    needs: [scan, patch]
+    if: "!cancelled() && needs.scan.result == 'success' && needs.scan.outputs.tickets != '[]'"
+    runs-on: ${{ vars.AGENT_POOL }}
+    strategy:
+      fail-fast: false
+      matrix:
+        ticket: ${{ fromJSON(needs.scan.outputs.tickets) }}
+    # A Rust workspace builds cold here, with its C dependencies (aws-lc).
+    timeout-minutes: 120
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: attempt-${{ github.run_attempt }}-scanned
+          path: scan
+      - uses: actions/download-artifact@v8
+        with:
+          name: attempt-${{ github.run_attempt }}-candidate-${{ matrix.ticket }}
+          path: proposal
+      - name: Apply the patch and run the project's tests
+        uses: PIPELINES/rust/.github/actions/watch@0000000000000000000000000000000000000000 # this pipeline's actions
+        with:
+          command: verify
+          target: ${{ matrix.ticket }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: attempt-${{ github.run_attempt }}-tested-${{ matrix.ticket }}
+          path: tested/
+          if-no-files-found: error
+  review:
+    # Another fresh sandbox, holding the model's key: the patch from the
+    # patch job, and the tests' results as data. The model reads the patched tree and runs nothing.
+    # Only when the tests' job succeeded: its conclusion, not a file in its
+    # workspace, says they passed. A matrix's result is the worst of its
+    # rows, so one target's failing tests hold back every target's review in
+    # that run (an application is one target; a sync's targets wait a day).
+    needs: [scan, verify]
+    if: "!cancelled() && needs.scan.result == 'success' && needs.verify.result == 'success'"
+    runs-on: ${{ vars.AGENT_POOL }}
+    strategy:
+      fail-fast: false
+      matrix:
+        ticket: ${{ fromJSON(needs.scan.outputs.tickets) }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: attempt-${{ github.run_attempt }}-scanned
+          path: scan
+      - uses: actions/download-artifact@v8
+        with:
+          name: attempt-${{ github.run_attempt }}-candidate-${{ matrix.ticket }}
+          path: proposal
+      - uses: actions/download-artifact@v8
+        with:
+          name: attempt-${{ github.run_attempt }}-tested-${{ matrix.ticket }}
+          path: tested
+      - name: Review the tested diff with the AI provider
+        env:
+          AI_BASE_URL: ${{ vars.AI_BASE_URL }}
+          AI_MODEL: ${{ vars.AI_MODEL }}
+          AI_API_KEY: ${{ secrets.AI_API_KEY }}
+          RUN_URL: ${{ vars.BROKKR_ORIGIN }}/#/${{ vars.WATCH_ORG }}/run/${{ github.repository }}/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+        uses: PIPELINES/rust/.github/actions/watch@0000000000000000000000000000000000000000 # this pipeline's actions
+        with:
+          command: review
+          target: ${{ matrix.ticket }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: attempt-${{ github.run_attempt }}-reviewed-${{ matrix.ticket }}
+          path: reviewed/
+          if-no-files-found: error
+  publish:
+    # Only this job holds the token that may push a branch and open a pull
+    # request, and it opens none for a patch without a passing test run: the
+    # tests' job succeeded, and its results are of this very patch. The token
+    # is the environment's, which only a run of main reaches.
+    needs: [scan, verify, review]
+    if: "!cancelled() && needs.scan.result == 'success' && needs.verify.result == 'success' && needs.review.result == 'success'"
+    environment: automation
+    runs-on: ${{ vars.WATCH_POOL }}
+    # It finds and edits an open pull request through Brokkr's API, as this job.
+    permissions:
+      contents: read
+      pull-requests: write
+    strategy:
+      fail-fast: false
+      matrix:
+        ticket: ${{ fromJSON(needs.scan.outputs.tickets) }}
+    timeout-minutes: 20
+    outputs:
+      ticket: ${{ matrix.ticket }}
+      pull: ${{ steps.pr.outputs.pull }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false, token: "${{ vars.REPOSITORY_HOST_URL == 'https://github.com' && secrets.WATCH_READ_TOKEN || github.token }}"}
+      - uses: actions/download-artifact@v8
+        with:
+          name: attempt-${{ github.run_attempt }}-scanned
+          path: scan
+      - uses: actions/download-artifact@v8
+        with:
+          name: attempt-${{ github.run_attempt }}-candidate-${{ matrix.ticket }}
+          path: proposal
+      - uses: actions/download-artifact@v8
+        with:
+          name: attempt-${{ github.run_attempt }}-tested-${{ matrix.ticket }}
+          path: tested
+      - uses: actions/download-artifact@v8
+        with:
+          name: attempt-${{ github.run_attempt }}-reviewed-${{ matrix.ticket }}
+          path: reviewed
+      - name: Propose the reviewed patch
+        id: pr
+        env:
+          MIRROR_GIT: ${{ vars.MIRROR_GIT }}
+          WATCH_READ_TOKEN: ${{ secrets.WATCH_READ_TOKEN }}
+          PUSH_TOKEN: ${{ secrets.WATCH_WRITE_TOKEN }}
+          GITHUB_TOKEN: ${{ vars.REPOSITORY_HOST_URL == 'https://github.com' && secrets.WATCH_WRITE_TOKEN || github.token }}
+          REPOSITORY_HOST_URL: ${{ vars.REPOSITORY_HOST_URL }}
+        uses: PIPELINES/rust/.github/actions/watch@0000000000000000000000000000000000000000 # this pipeline's actions
+        with:
+          command: publish
+          target: ${{ matrix.ticket }}
+  outcome:
+    # What the scan and the publisher found, as the run's dependency-check
+    # artifact.
+    needs: [scan, patch, verify, review, publish]
+    if: always() && needs.scan.result != 'skipped'
+    runs-on: ${{ vars.WATCH_POOL }}
+    timeout-minutes: 10
+    outputs:
+      triage: ${{ steps.record.outputs.triage }}
+    steps:
+      - name: Record what the run found
+        id: record
+        env:
+          STATUS: ${{ needs.scan.outputs.status }}
+          PULLS: ${{ needs.scan.outputs.pulls }}
+          PULL: ${{ needs.publish.outputs.pull }}
+          CHECKS: ${{ needs.scan.outputs.checks }}
+          SCAN_RESULT: ${{ needs.scan.result }}
+          PATCH_RESULT: ${{ needs.patch.result }}
+          VERIFY_RESULT: ${{ needs.verify.result }}
+          REVIEW_RESULT: ${{ needs.review.result }}
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+          BITBUCKET_PUBLIC: ${{ vars.BITBUCKET_PUBLIC }}
+          REPOSITORY_HOST_URL: ${{ vars.REPOSITORY_HOST_URL }}
+          BROKKR_ORIGIN: ${{ vars.BROKKR_ORIGIN }}
+          WATCH_ORG: ${{ vars.WATCH_ORG }}
+          CHECKED: ${{ inputs.checked }}
+        uses: PIPELINES/rust/.github/actions/watch@0000000000000000000000000000000000000000 # this pipeline's actions
+        with:
+          command: record
+      - if: steps.record.outputs.report == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: dependency-check
+          path: ${{ runner.temp }}/dependency-check.json
+          if-no-files-found: error

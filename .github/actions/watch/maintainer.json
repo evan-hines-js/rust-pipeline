@@ -1,0 +1,50 @@
+{
+  "default_agent": "maintainer",
+  "agent": {
+    "maintainer": {
+      "mode": "primary",
+      "description": "Apply an update plan to a Maven, npm, Python or Rust project",
+      "prompt": "Move each dependency in the supplied plan to the version it names, in its manifest and lock file (for Rust, Cargo.toml's requirement and Cargo.lock), and repair each failed check it lists. Make the smallest necessary compatibility edits to the project's source. Never weaken, skip or delete a test or check. Leave the project's own version alone. Run the project's tests with the command you are given, correct failures and briefly describe what changed. Leave all changes uncommitted.",
+      "permission": {
+        "*": "deny",
+        "read": "allow",
+        "grep": "allow",
+        "glob": "allow",
+        "edit": {
+          "*": "deny",
+          "pom.xml": "allow",
+          "*/pom.xml": "allow",
+          "*.java": "allow",
+          "package.json": "allow",
+          "*/package.json": "allow",
+          "package-lock.json": "allow",
+          "*/package-lock.json": "allow",
+          "*.js": "allow",
+          "*.cjs": "allow",
+          "*.mjs": "allow",
+          "*.ts": "allow",
+          "requirements*.txt": "allow",
+          "pyproject.toml": "allow",
+          "*.py": "allow",
+          "Cargo.toml": "allow",
+          "*/Cargo.toml": "allow",
+          "Cargo.lock": "allow",
+          "*.rs": "allow"
+        },
+        "bash": {
+          "*": "deny",
+          "mvn verify": "allow",
+          "npm install *": "allow",
+          "npm ci": "allow",
+          "npm test": "allow",
+          "python3 -m pytest*": "allow",
+          "python3 -m unittest*": "allow",
+          "cargo update *": "allow",
+          "cargo check *": "allow",
+          "cargo test *": "allow",
+          "rustup toolchain install": "allow"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,44 @@
+name: Update watch
+description: >
+  One command of the update watch (watch.py says what each does), run in the
+  job's workspace. Each step is given only the credentials it uses, by its
+  caller's env.
+inputs:
+  command:
+    description: scan, patch, verify, review, publish or record
+    required: true
+  target:
+    description: The scanned target it works on; scan and record take none
+    default: ""
+outputs:
+  status:
+    description: What the scan says of an application (scan)
+    value: ${{ steps.watch.outputs.status }}
+  tickets:
+    description: The targets to patch, a JSON list (scan)
+    value: ${{ steps.watch.outputs.tickets }}
+  pulls:
+    description: The pull requests already open, a number by target, as JSON (scan)
+    value: ${{ steps.watch.outputs.pulls }}
+  checks:
+    description: The failed checks the plan repairs, a JSON list (scan)
+    value: ${{ steps.watch.outputs.checks }}
+  pull:
+    description: The pull request's number (publish)
+    value: ${{ steps.watch.outputs.pull }}
+  report:
+    description: Whether the scan left an outcome to keep (record)
+    value: ${{ steps.watch.outputs.report }}
+  triage:
+    description: The outcome in full, as JSON (record)
+    value: ${{ steps.watch.outputs.triage }}
+runs:
+  using: composite
+  steps:
+    - id: watch
+      shell: sh
+      env:
+        ACTION: ${{ github.action_path }}
+        COMMAND: ${{ inputs.command }}
+        TARGET: ${{ inputs.target }}
+      run: python3 -B "$ACTION/watch.py" "$COMMAND" ${TARGET:+"$TARGET"}

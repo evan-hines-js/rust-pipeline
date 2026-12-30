@@ -1,0 +1,43 @@
+name: Failure explanation
+description: >
+  One step of a failure explanation (explain-failure.yml): `read` the run's
+  failed jobs' logs through the job's own API (its `actions: read`), `ask`
+  opencode on the AI provider (AI_BASE_URL, AI_MODEL, AI_API_KEY) to explain
+  them, or `post` the explanation on the pull request, updating the earlier
+  one in place, or resolving it in a run that passed. Each step is given only
+  the credential it uses, by its caller's env.
+inputs:
+  do:
+    description: read, ask or post
+    required: true
+outputs:
+  failed:
+    description: Whether any job of the run failed (read)
+    value: ${{ steps.do.outputs.failed }}
+  failure_kind:
+    description: app, platform or unknown, as the model judged the failure (post)
+    value: ${{ steps.do.outputs.failure_kind }}
+  failure_headline:
+    description: The model's one-line headline of the failure, masked, at most 200 characters (post)
+    value: ${{ steps.do.outputs.failure_headline }}
+  failure_report:
+    description: The HTML report it uploaded, as artifact/file; empty, as it uploads none (post)
+    value: ${{ steps.do.outputs.failure_report }}
+  ai_model:
+    description: The model asked (AI_MODEL); empty when no AI provider is configured (post)
+    value: ${{ steps.do.outputs.ai_model }}
+runs:
+  using: composite
+  steps:
+    - id: do
+      shell: sh
+      env:
+        DO: ${{ inputs.do }}
+        ACTION: ${{ github.action_path }}
+        GITHUB_TOKEN: ${{ github.token }}
+      run: |
+        case "$DO" in
+          ask) sh "$ACTION/ask.sh" "$RUNNER_TEMP/explain" ;;
+          read|post) python3 -I "$ACTION/explain.py" "$DO" "$RUNNER_TEMP/explain" ;;
+          *) echo "::warning::failure explanation: unknown step $DO" ;;
+        esac

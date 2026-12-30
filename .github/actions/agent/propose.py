@@ -1,0 +1,151 @@
+"""Commit the requested paths, push a proposal branch and open its pull
+request, both at the repository host (REPOSITORY_HOST_URL, the organization's
+variable: GITHUB_SERVER_URL is Brokkr's own origin), Bitbucket or GitHub, and
+both with PUSH_TOKEN, an access token of the repository's project, whose
+pushes and pull requests start workflows. With a repository's own token, or through Brokkr with the
+job's, they start nothing. Git presents that token
+alone: Brokkr gives no job a credential that pushes on every host, and a
+job's own checkout credential is left out. An open pull request is found and
+edited through Brokkr's GitHub-compatible API (GITHUB_API_URL, as the runner
+sets it) with the job's GITHUB_TOKEN, which the workflow grants
+pull-requests: write."""
+import argparse
+import base64
+import json
+import os
+import subprocess
+from pathlib import Path
+from urllib import error, request
+from urllib.parse import urlencode
+
+GITHUB = "https://github.com"
+
+
+def pulls_url():
+    return f"{os.environ['GITHUB_API_URL'].rstrip('/')}/repos/{os.environ['GITHUB_REPOSITORY']}/pulls"
+
+
+def call(method, url, body=None, token="GITHUB_TOKEN"):
+    """The answer to one request, parsed: Brokkr's as the job, or the
+    repository host's with PUSH_TOKEN. `token` names the variable holding
+    the one sent."""
+    headers = {"Authorization": "Bearer " + os.environ[token], "Accept": "application/json"}
+    data = None
+    if body is not None:
+        data, headers["Content-Type"] = json.dumps(body).encode(), "application/json"
+    with request.urlopen(request.Request(url, data, method=method, headers=headers), timeout=60) as reply:
+        return json.load(reply)
+
+
+def pull_from(branch):
+    """The open pull request from `branch` of this repository, as GitHub
+    lists it ({"number", "title", "body", ...}), or None."""
+    owner = os.environ["GITHUB_REPOSITORY"].split("/")[0]
+    query = urlencode({"state": "open", "head": f"{owner}:{branch}", "per_page": 100})
+    return next((pr for pr in call("GET", f"{pulls_url()}?{query}") if pr["head"]["ref"] == branch), None)
+
+
+def on_github():
+    return os.environ["REPOSITORY_HOST_URL"] == GITHUB
+
+
+def open_pull(branch, base, title, body):
+    """The number of a pull request opened from `branch` onto `base` at the
+    repository host, or None where one is open from it already."""
+    repository = os.environ["GITHUB_REPOSITORY"]
+    if on_github():
+        number, duplicate = "number", (422, "message", "A pull request already exists for ")
+        url = f"https://api.github.com/repos/{repository}/pulls"
+        asked = {"title": title, "body": body, "head": branch, "base": base}
+    else:
+        number, duplicate = "id", (409, "exceptionName", ".DuplicatePullRequestException")
+        key, slug = repository.split("/")
+        at = {"slug": slug, "project": {"key": key}}
+        host = os.environ["REPOSITORY_HOST_URL"].removesuffix("/scm")
+        url = f"{host}/rest/api/latest/projects/{key}/repos/{slug}/pull-requests"
+        asked = {"title": title, "description": body, "fromRef": {"id": f"refs/heads/{branch}", "repository": at},
+                 "toRef": {"id": f"refs/heads/{base}", "repository": at}}
+    try:
+        return call("POST", url, asked, "PUSH_TOKEN")[number]
+    except error.HTTPError as refused:
+        status, field, says = duplicate
+        if refused.code == status and any(says in (item.get(field) or "")
+                                          for item in json.load(refused).get("errors") or []):
+            return None
+        raise
+
+
+def pull_page(number):
+    """Where a person reads pull request `number`."""
+    repository = os.environ["GITHUB_REPOSITORY"]
+    if on_github():
+        return f"{GITHUB}/{repository}/pull/{number}"
+    key, slug = repository.split("/")
+    return f"{os.environ['BITBUCKET_PUBLIC']}/projects/{key}/repos/{slug}/pull-requests/{number}/overview"
+
+
+def git_header(token):
+    """`token` as the repository host's git takes it: GitHub's as a password
+    alone."""
+    if on_github():
+        return "Authorization: Basic " + base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    return "Authorization: Bearer " + token
+
+
+def git(*args, env=None):
+    return subprocess.run(["git", "-c", "user.name=Update proposals", "-c", "user.email=proposals@noreply.invalid",
+                           *args], check=True, env=env, capture_output=True, text=True).stdout
+
+
+def submit(branch, title, summary, paths, replace=False):
+    """The pull request's number, or None when nothing changed. A pull request
+    already open from `branch` is kept; with `replace`, it takes this title and
+    summary too."""
+    summary = summary.read_text().strip() or "The agent gave no summary."
+    event = json.load(open(os.environ["GITHUB_EVENT_PATH"]))
+    repository = os.environ["GITHUB_REPOSITORY"]
+    server = os.environ["REPOSITORY_HOST_URL"]
+    origin = server.removesuffix("/scm")
+    token = os.environ["PUSH_TOKEN"]
+    base = (event.get("repository") or {}).get("default_branch") or "main"
+    git("add", "-A", "--", *paths)
+    if not git("diff", "--cached", "--name-only", "--", *paths).strip():
+        print("nothing changed: no pull request")
+        return
+    git("checkout", "-q", "-B", branch)
+    git("commit", "-q", "--only", "-m", title, "--", *paths)
+    # The job's checkout credential is left out; this token, in git's
+    # environment rather than its arguments, is the only one sent.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG_")}
+    env.update({"GIT_CONFIG_COUNT": "2",
+                "GIT_CONFIG_KEY_0": f"http.{origin}/.extraheader", "GIT_CONFIG_VALUE_0": "",
+                "GIT_CONFIG_KEY_1": f"http.{origin}/.extraheader",
+                "GIT_CONFIG_VALUE_1": git_header(token)})
+    url, ref = f"{server}/{repository}", f"refs/heads/{branch}"
+    mode = "--no-force"
+    if replace:
+        remote = git("ls-remote", url, ref, env=env).split()
+        mode = f"--force-with-lease={ref}:{remote[0] if remote else ''}"
+    git("push", mode, url, f"HEAD:{ref}", env=env)
+    print("pushed", branch)
+    body = summary[:30000]
+    made = open_pull(branch, base, title, body)
+    if made is not None:
+        print("opened pull request", made)
+        return made
+    found = pull_from(branch)
+    print("pull request", found["number"], "from", branch, "is already open; its branch now holds this change")
+    if replace:
+        call("PATCH", f"{pulls_url()}/{found['number']}", {"title": title, "body": body})
+    return found["number"]
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--replace", action="store_true", help="replace the existing proposal branch")
+    parser.add_argument("branch")
+    parser.add_argument("title")
+    parser.add_argument("summary", type=Path)
+    parser.add_argument("paths", nargs="+")
+    args = parser.parse_args()
+    submit(args.branch, args.title, args.summary, args.paths, args.replace)

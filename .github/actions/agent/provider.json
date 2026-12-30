@@ -1,0 +1,17 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "enabled_providers": ["ai"],
+  "provider": {
+    "ai": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "AI",
+      "options": {
+        "apiKey": "{env:AI_API_KEY}"
+      }
+    }
+  },
+  "share": "disabled",
+  "autoupdate": false,
+  "lsp": false,
+  "formatter": false
+}

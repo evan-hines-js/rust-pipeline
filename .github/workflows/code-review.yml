@@ -1,0 +1,51 @@
+# Code review: each pull request reviewed by opencode on the caller's AI
+# provider, with one summary comment and a comment on each line it has
+# something to say about. A caller runs it on pull_request alone.
+#
+# It runs in a sandbox (vars.AGENT_POOL) whose egress should be Brokkr, the
+# repository's checkout, the AI provider for opencode alone, and the pull
+# request's comments for the posting step alone. The step that runs the model
+# holds its key and no repository token; the step that posts, the job's token
+# and no key.
+name: Code review
+on:
+  workflow_call:
+    secrets:
+      AI_API_KEY:
+        description: The AI provider's key; with none, nothing is reviewed
+        required: false
+permissions:
+  contents: read
+jobs:
+  review:
+    runs-on: ${{ vars.AGENT_POOL }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Diff against the base
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.sha }}
+        run: git diff --no-color "$BASE...$HEAD" > "$RUNNER_TEMP/pr.diff"
+      - name: Review with opencode on the AI provider
+        uses: PIPELINES/rust/.github/actions/review@0000000000000000000000000000000000000000 # this pipeline's actions
+        with:
+          do: ask
+          diff: ${{ runner.temp }}/pr.diff
+          review: ${{ runner.temp }}/review.out
+        env:
+          AI_BASE_URL: ${{ vars.AI_BASE_URL }}
+          AI_MODEL: ${{ vars.AI_MODEL }}
+          AI_API_KEY: ${{ secrets.AI_API_KEY }}
+      - name: Post the review to the pull request
+        # It posts with the job's checkout token, from its git configuration.
+        uses: PIPELINES/rust/.github/actions/review@0000000000000000000000000000000000000000 # this pipeline's actions
+        with:
+          do: post
+          diff: ${{ runner.temp }}/pr.diff
+          review: ${{ runner.temp }}/review.out
+        env:
+          AI_MODEL: ${{ vars.AI_MODEL }}
+          REPOSITORY_HOST_URL: ${{ vars.REPOSITORY_HOST_URL }}

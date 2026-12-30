@@ -1,0 +1,32 @@
+name: Code review
+description: >
+  One step of a code review (code-review.yml): `ask` opencode on the AI
+  provider (AI_BASE_URL, AI_MODEL, AI_API_KEY) to review a diff, or `post`
+  its answer to the pull request with the job's checkout token
+  (REPOSITORY_HOST_URL). Each step is given only the credential it uses, by
+  its caller's env.
+inputs:
+  do:
+    description: ask or post
+    required: true
+  diff:
+    description: The pull request's diff
+    required: true
+  review:
+    description: The file the answer is written to, and posted from
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: sh
+      env:
+        ACTION: ${{ github.action_path }}
+        DO: ${{ inputs.do }}
+        DIFF: ${{ inputs.diff }}
+        REVIEW: ${{ inputs.review }}
+      run: |
+        case "$DO" in
+          ask) sh "$ACTION/review.sh" "$DIFF" "$REVIEW" ;;
+          post) python3 -I "$ACTION/post.py" "$REVIEW" "$DIFF" ;;
+          *) echo "code review: unknown step $DO" >&2; exit 2 ;;
+        esac

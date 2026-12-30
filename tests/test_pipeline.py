@@ -13,7 +13,7 @@ SOURCE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SOURCE))
 import rust_pipeline  # noqa: E402
 
-USES = re.compile(r"uses:\s*(\S+)")
+USES = re.compile(r"^[^#\n]*uses:\s*(\S+)", re.M)
 SIGNS = ("    permissions:\n      contents: read\n      id-token: write\n      attestations: write\n")
 
 
@@ -25,7 +25,7 @@ def jobs_of(workflow):
 class Pipeline(unittest.TestCase):
     def test_the_published_workflow_pins_every_action_by_commit(self):
         (_, actions_files, first), (_, files, _) = rust_pipeline.pipeline()
-        workflow = files[rust_pipeline.WORKFLOW].decode()
+        workflow = "\n".join(files[path].decode() for path in rust_pipeline.WORKFLOWS)
         self.assertNotIn(rust_pipeline.UNPUBLISHED, workflow)
         for used in USES.findall(workflow):
             name, _, ref = used.partition("@")
