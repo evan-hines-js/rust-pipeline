@@ -812,7 +812,8 @@ def passed(results):
 def untouched(ticket):
     """The tests' results of the tree as it was scanned, on this same machine:
     what fails here with no update at all. None where the ticket is to repair
-    a failing test, which nothing lets off."""
+    a failing test, which nothing lets off. One that does not even build here
+    ends the run: no update of it could be proven, by a model or without."""
     if any("test" in repair for repair in ticket["repairs"]):
         return None
     root = Path(os.environ["RUNNER_TEMP"]) / "target"
@@ -821,7 +822,10 @@ def untouched(ticket):
     try:
         work = checkout(ticket)
         submodules(ticket, work)
-        results, _, _ = tested(ticket, work)
+        results, log, _ = tested(ticket, work)
+        if results["errors"] and not results["tests"]:
+            raise SystemExit("The project does not build here without the update either, so no update of it can be "
+                             "proven. Its build ends:\n" + "\n".join(log.splitlines()[-60:]))
         return {key: results[key] for key in ("tests", "failing")}
     finally:
         shutil.rmtree(root)

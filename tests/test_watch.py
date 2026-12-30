@@ -1268,6 +1268,20 @@ class Watch(unittest.TestCase):
             self.watch.make_patch(ticket)
         self.assertIn('Leave them, and the code they test, as they are: ["old::kill"]', prompts[0])
 
+    def test_a_project_that_does_not_build_without_the_update_ends_the_run(self):
+        """Before any model is asked, with the end of its own build."""
+        ticket, cargo, prompts = self.test_a_rust_target_reads_its_lockfile_and_its_toolchain(), self.watch.CARGO, []
+
+        def test(work, env, log):
+            log.append("error: curl https://charts.test failed")
+            return {"exit": 101, "tests": 0, "failures": 0, "errors": 1, "skipped": 0, "failing": [], "reports": []}
+        with self.registries(), self.image(), patch.object(cargo, "apply", return_value=[]), \
+                patch.object(cargo, "test", side_effect=test), \
+                patch.object(self.watch, "asked", side_effect=lambda *a: prompts.append(a)), \
+                self.assertRaisesRegex(SystemExit, r"(?s)does not build here without the update either.*curl https://charts\.test failed"):
+            self.watch.make_patch(ticket)
+        self.assertEqual(prompts, [])
+
     def generating(self, script, passes_on):
         """An update of a checkout with a file it generates from its code, whose
         tests pass once that file holds `passes_on`; the prompts, and the paths

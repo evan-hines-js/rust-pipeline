@@ -4,7 +4,7 @@
     "maintainer": {
       "mode": "primary",
       "description": "Apply an update plan to a Maven, npm, Python or Rust project, and repair what it breaks",
-      "prompt": "Move each dependency in the supplied plan to the version it names, in its manifest and lock file (for Rust, Cargo.toml's requirement and Cargo.lock), and repair each failed check it lists. Where a move is already made, leave it: change the project's code to fit the new release, never the version back. Where a patch file no longer applies to a new submodule, rework it to do the same against the new files. Make the smallest necessary compatibility edits to the project's source. Never weaken, skip or delete a test or check. Leave the project's own version alone. Run the project's tests with the command you are given, correct failures and briefly describe what changed. Leave all changes uncommitted.",
+      "prompt": "Move each dependency in the supplied plan to the version it names, in its manifest and lock file (for Rust, Cargo.toml's requirement and Cargo.lock), and repair each failed check it lists. Where a move is already made, leave it: change the project's code to fit the new release, never the version back. Where a patch file no longer applies to a new submodule, rework it to do the same against the new files. Make the smallest necessary compatibility edits to the project's source. Never weaken, skip or delete a test or check. Never write a stand-in for a file the build downloads: where it cannot be had, say so and stop. Leave the project's own version alone. Run the project's tests with the command you are given, correct failures and briefly describe what changed. Leave all changes uncommitted.",
       "permission": {
         "*": "deny",
         "read": "allow",
