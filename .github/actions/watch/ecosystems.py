@@ -609,6 +609,12 @@ class Cargo(Ecosystem):
         """Cargo as it may reach the network: the image's, whatever the workspace pins."""
         return {**env, **self.homes(), "RUSTUP_HOME": str(self.IMAGE), "RUSTUP_TOOLCHAIN": self.image()}
 
+    def check(self, script, work, env, log):
+        """One of the caller's own checks: its script, at the root, with the
+        workspace's toolchain and the crates already fetched. Its exit code."""
+        code, built = self.toolchain(work, work, env, log)
+        return code or self.run(["./" + script], work, {**built, "CARGO_NET_OFFLINE": "true"}, log)
+
     def toolchain(self, at, work, env, log):
         """Where the workspace at `at` builds: on the release the nearest
         rust-toolchain.toml pins, as rustup reads it, from the image when it
@@ -763,6 +769,9 @@ class Cargo(Ecosystem):
             left_out = [arg for name in self.untested if name in own for arg in ("--exclude", name)]
             members = {name for name in own if at == next(up for up in (work / written[name]).parents if up in folders | {work})}
             if members and members <= set(self.untested):
+                # Its crates all the same, for a check of the caller's that builds it its own way.
+                code = self.run(["cargo", "fetch", "--locked"], at, self.online(env), log)
+                total["exit"], total["errors"] = total["exit"] or code, total["errors"] + bool(code)
                 continue
             place = [] if lock == "Cargo.lock" else ["--manifest-path", str(Path(lock).parent / "Cargo.toml")]
             commands.append(" ".join([self.test_command, *place, *left_out]))
