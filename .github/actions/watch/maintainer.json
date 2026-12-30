@@ -30,6 +30,7 @@
           "*/Cargo.toml": "allow",
           "Cargo.lock": "allow",
           "*/Cargo.lock": "allow",
+          "*/Cargo.toml.orig": "allow",
           "*.patch": "allow",
           "*.rs": "allow"
         },

@@ -34,6 +34,10 @@ on:
         description: 'Dependencies kept below a release, as JSON, {"name": {"below": "2.0.0", "why": "..."}}; every pull request names them'
         type: string
         default: "{}"
+      vendored:
+        description: 'The script that moves the crates kept under [patch] with changes, and the folders it writes, as JSON, {"run": "...", "writes": ["..."]}'
+        type: string
+        default: "null"
       maven-repository:
         description: Where Maven artifacts come from, the one address the sandbox needs for them
         type: string
@@ -69,6 +73,7 @@ env:
   WATCH_TREES: ${{ inputs.trees }}
   WATCH_UNTESTED: ${{ inputs.untested }}
   WATCH_HELD: ${{ inputs.held }}
+  WATCH_VENDORED: ${{ inputs.vendored }}
   MAVEN_REPOSITORY: ${{ inputs.maven-repository }}
 
 jobs:

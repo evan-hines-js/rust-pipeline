@@ -11,12 +11,13 @@ rest read their public registries: npm reads registry.npmjs.org, pip reads pypi.
 (index.crates.io) and its downloads (static.crates.io). A Rust project's
 toolchain is one more dependency (Toolchain): the release every
 rust-toolchain.toml pins, against Rust's newest stable release. So is a Git
-submodule (Submodule), against the newest release its repository tags.
+submodule (Submodule), against the newest release its repository tags, and a
+crate the repository carries with patches of its own (Vendored).
 
 An ecosystem whose change is mechanical makes it itself (apply): Cargo moves
 Cargo.toml's requirements and the lockfile, Toolchain rewrites the channel,
-Submodule moves the commit. What it cannot make, a model does: the rest of the
-plan, and every repair."""
+Submodule moves the commit, Vendored runs the repository's own script. What it
+cannot make, a model does: the rest of the plan, and every repair."""
 import json
 import os
 import re
@@ -493,9 +494,10 @@ class Cargo(Ecosystem):
         return packages
 
     @staticmethod
-    def written(repo):
-        """{crate: its Cargo.toml} of each crate the repository's owners write:
-        none a submodule brings, nor one vendored in place of a release ([patch])."""
+    def crates(repo):
+        """{crate: its Cargo.toml} twice: of each crate the repository's owners
+        write, and of each vendored in place of a release ([patch]). None a
+        submodule brings."""
         found, vendored = {}, set()
         for path in own_files(repo, "Cargo.toml"):
             section = ""
@@ -509,7 +511,11 @@ class Cargo(Ecosystem):
                 place = re.search(r'\bpath\s*=\s*"([^"]+)"', line)
                 if place and section.startswith("patch."):
                     vendored.add(os.path.normpath(Path(path).parent / place[1] / "Cargo.toml"))
-        return {name: path for name, path in found.items() if path not in vendored}
+        return tuple({name: path for name, path in found.items() if (path in vendored) == carried}
+                     for carried in (False, True))
+
+    def written(self, repo):
+        return self.crates(repo)[0]
 
     def check_untested(self, repo):
         """Refuse an `untested` that is no package of the repository's own:
@@ -946,9 +952,88 @@ class Submodule(Ecosystem):
         return []
 
 
-# The toolchain and the submodules before Cargo: its moves and tests are made
-# on the new ones.
-ECOSYSTEMS = {e.osv: e for e in (Maven(), Npm(), PyPI(), Toolchain(), Submodule(), Cargo())}
+class Vendored(Ecosystem):
+    """The crates a repository carries under [patch] with changes of its own,
+    each against crates.io's newest release. Only the repository knows how it
+    keeps them, so the caller names its script and the folders that writes
+    (`vendored`, {"run": "scripts/update-vendor.py", "writes": ["vendor"]});
+    without one they stay as they are. The script is called as
+
+        RUN PACKAGE=VERSION...
+
+    with every published crate it may need, the present release and the new
+    one, in Cargo's download cache (CARGO_HOME). It moves them, changes and
+    all, and exits 0; or names the files it left conflict markers in, exits
+    otherwise, and goes on from there when called again without them. It never
+    leaves out one of the repository's changes of itself: that is a person's.
+    It has no tests of its own: the project's run with the new crates in place."""
+    osv = "vendored crate"
+    test_command = None
+    advised = False
+    PATH = re.compile(r"(?!\.)[\w.-]+(?:/(?!\.)[\w.-]+)*")
+
+    def __init__(self, cargo):
+        self.cargo, self.caller, self.said = cargo, None, ""
+
+    def releases(self, package):
+        return self.cargo.releases(package)
+
+    def compare(self, left, right):
+        return self.cargo.compare(left, right)
+
+    def compatible(self, left, right):
+        return self.cargo.compatible(left, right)
+
+    def precedence(self, version):
+        return self.cargo.precedence(version)
+
+    def called(self, caller):
+        if caller and (set(caller) != {"run", "writes"} or not caller["writes"]
+                       or not all(self.PATH.fullmatch(path) for path in [caller["run"], *caller["writes"]])):
+            raise ValueError('vendored: {"run": the script that moves them, "writes": [the folders it writes]}')
+        self.caller = caller
+
+    def detect(self, repo):
+        return bool(self.caller and self.cargo.crates(repo)[1])
+
+    def writes(self, path):
+        """Whether the caller's script may write this path."""
+        return bool(self.caller) and any(path.startswith(folder + "/") for folder in self.caller["writes"])
+
+    def dependencies(self, repo):
+        found = {}
+        for name, path in self.cargo.crates(repo)[1].items():
+            package = re.split(r"(?m)^\[(?!package\])", (Path(repo) / path).read_text().partition("[package]")[2])[0]
+            version = re.search(r'^version\s*=\s*"([^"]+)"', package, re.M)
+            if version:
+                found[name, version[1]] = [path]
+        return found, []
+
+    def apply(self, work, plan, env, log, refresh=False):
+        """The script run for the whole plan, then what the repository's own
+        crates require raised to the moved releases, and locked."""
+        if not plan:
+            return []
+        work, env = Path(work), self.cargo.online(env)
+        for item in plan:
+            for version in (item["installed"], item["version"]):
+                self.run(["cargo", "info", "--quiet", "--registry", "crates-io", f"{item['package']}@{version}"],
+                         work.parent, env, log)
+        self.run([work / self.caller["run"], *(f"{i['package']}={i['version']}" for i in plan)], work, env, log)
+        self.said = log[-1]
+        now = self.dependencies(work)[0]
+        made = [i for i in plan if (i["package"], i["version"]) in now]
+        for lock in own_files(work, "Cargo.lock") if made else []:
+            self.cargo.require(work, lock, made)
+            # It may not resolve before the rest of the plan is made; Cargo then does it all.
+            self.run(["cargo", "update"], (work / lock).parent, env, log)
+        return [i for i in plan if i not in made]
+
+
+# The toolchain, the submodules and the vendored crates before Cargo: its
+# moves and tests are made on the new ones.
+CARGO = Cargo()
+ECOSYSTEMS = {e.osv: e for e in (Maven(), Npm(), PyPI(), Toolchain(), Submodule(), Vendored(CARGO), CARGO)}
 # Manifests the watch knows of but does not read, named in the scan.
 UNWATCHED = {"go.mod": "Go", "Gemfile": "Bundler", "composer.json": "Composer"}
 

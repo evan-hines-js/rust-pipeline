@@ -4,6 +4,7 @@ where no AI provider is configured."""
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -66,6 +67,20 @@ class Post(unittest.TestCase):
         only, = self.posted("I could not read it.")
         self.assertIn("I could not read it.", only["text"])
         self.assertEqual(self.posted(None), [])
+
+    def test_the_reviewer_is_told_what_is_proven_already(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            review, agent, diff, out = Path(tmp, "review"), Path(tmp, "agent"), Path(tmp, "diff"), Path(tmp, "out")
+            review.mkdir()
+            agent.mkdir()
+            shutil.copy(REVIEW / "review.sh", review)
+            (agent / "opencode.sh").write_text('echo "$3"\n')
+            diff.write_text(DIFF)
+            for known, asked in ((["The tests passed."], "against the base branch. The tests passed.\n"),
+                                 ([], "against the base branch.\n")):
+                subprocess.run(["sh", str(review / "review.sh"), str(diff), str(out), *known], capture_output=True, check=True,
+                               env={"PATH": "/usr/bin:/bin", "AI_BASE_URL": "https://ai.test", "AI_API_KEY": "k"})
+                self.assertTrue(out.read_text().endswith(asked), out.read_text())
 
     def test_with_no_ai_provider_there_is_no_review(self):
         with tempfile.TemporaryDirectory() as tmp:

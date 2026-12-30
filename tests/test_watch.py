@@ -133,14 +133,17 @@ def osv(path, body=None):
     return next(r for r in ADVISORIES.values() if r["id"] == path.split("/", 1)[1])
 
 
-def load(kind="app", trees=(), untested=(), held=None):
+VENDORED = {"run": "move.sh", "writes": ["changes", "vendor"]}
+
+
+def load(kind="app", trees=(), untested=(), held=None, vendored=None):
     """The watch as its workflow runs it for a caller of this kind."""
     for name in ("ecosystems", "manifest", "propose", "post"):
         sys.modules.pop(name, None)
     spec = importlib.util.spec_from_file_location("watch_under_test", WATCH / "watch.py")
     module = importlib.util.module_from_spec(spec)
     with patch.dict(os.environ, WATCH_KIND=kind, WATCH_TREES=json.dumps(trees), WATCH_UNTESTED=json.dumps(untested),
-                    WATCH_HELD=json.dumps(held or {})):
+                    WATCH_HELD=json.dumps(held or {}), WATCH_VENDORED=json.dumps(vendored)):
         spec.loader.exec_module(module)
     return module
 
@@ -157,7 +160,10 @@ def git(root, *args):
 
 class Called(unittest.TestCase):
     def test_only_an_application_builds_against_trees_or_leaves_packages_untested(self):
-        for wrong in ({"kind": "mirrors", "untested": ["gui"]}, {"kind": "mirrors", "held": {"serde": {"below": "2.0.0", "why": "x"}}}, {"held": {"serde": "x"}}, {"kind": "mirrors", "trees": [{"path": "../x"}]},
+        for wrong in ({"kind": "mirrors", "untested": ["gui"]}, {"kind": "mirrors", "held": {"serde": {"below": "2.0.0", "why": "x"}}}, {"held": {"serde": "x"}},
+                      {"vendored": {"run": "move.sh"}}, {"vendored": {"run": "move.sh", "writes": []}}, {"vendored": {"run": "../move.sh", "writes": ["vendor"]}},
+                      {"vendored": {"run": "move.sh", "writes": [".github"]}}, {"kind": "mirrors", "vendored": VENDORED},
+                      {"kind": "mirrors", "trees": [{"path": "../x"}]},
                       {"kind": "other"}):
             with self.subTest(wrong), self.assertRaises(ValueError):
                 load(**wrong)
@@ -165,6 +171,7 @@ class Called(unittest.TestCase):
     def test_what_the_caller_says_reaches_the_watch(self):
         workflow = WORKFLOW.read_text()
         for name, of in (("WATCH_KIND", "kind"), ("WATCH_TREES", "trees"), ("WATCH_UNTESTED", "untested"), ("WATCH_HELD", "held"),
+                         ("WATCH_VENDORED", "vendored"),
                          ("MAVEN_REPOSITORY", "maven-repository")):
             self.assertIn(f"\n  {name}: ${{{{ inputs.{of} }}}}\n", workflow)
             self.assertIn(f"\n      {of}:\n", workflow.split("\njobs:\n")[0])
@@ -717,6 +724,7 @@ class Watch(unittest.TestCase):
 
         def reviewer(argv, *args, **kwargs):
             if str(argv[1]).endswith("review.sh"):
+                self.assertIn("tests passed on exactly this change", argv[4])
                 Path(argv[3]).write_text('{"summary": "Lockfile only.", "comments": []}')
                 return subprocess.CompletedProcess(argv, 0)
             return real(argv, *args, **kwargs)
@@ -971,6 +979,87 @@ class Watch(unittest.TestCase):
         listed = subprocess.run(["git", "-C", str(self.repo), "ls-files", "-s", "runtime/module"], capture_output=True,
                                 text=True, check=True).stdout
         self.assertIn(commits["0.1.10"], listed)
+
+    def carrying(self, model):
+        """This checkout carrying a changed `rand` under [patch], and its script,
+        which stops once at a conflict; `model` is the model's turn there. The
+        ticket, what the script was called with, and what Cargo was."""
+        self.watch = load(vendored=VENDORED)
+        self.rust()
+        self.project_more({
+            "Cargo.toml": '[workspace]\nmembers = ["crates/ledger"]\n\n[patch.crates-io]\nrand = { path = "vendor/rand" }\n',
+            "Cargo.lock": cargo_lock().replace(f'version = "0.7.3"\nsource = "{REGISTRY}"', 'version = "0.7.3"'),
+            "vendor/rand/Cargo.toml": '[package]\nname = "rand"\nversion = "0.7.3"\n\n[dependencies.libc]\nversion = "0.2"\n',
+            "vendor/rand/old.rs": "old", "changes/1.patch": "ours",
+            "rust-toolchain.toml": toolchain("1.99.0"), "policy/rust-toolchain.toml": toolchain("1.99.0"),
+            "move.sh": '#!/bin/sh\necho "$@" >> "$CALLED"\nmkdir -p target\n'
+                       '[ -f target/merge ] || echo "<<<<<<< ours" > target/merge\n'
+                       'if grep -q "<<<<<<<" target/merge; then echo "conflict in target/merge"; exit 1; fi\n'
+                       'sed -i.b s/0.7.3/0.8.5/ vendor/rand/Cargo.toml && rm vendor/rand/Cargo.toml.b vendor/rand/old.rs\n'
+                       'echo new > vendor/rand/configure && chmod +x vendor/rand/configure && cp target/merge changes/1.patch\n'})
+        (self.repo / "move.sh").chmod(0o755)
+        (self.repo / ".gitignore").write_text("target/\n")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-qm", "a vendored crate")
+        cargo, real, ran, turns = self.watch.CARGO, subprocess.run, [], []
+        passing = {"exit": 0, "tests": 3, "failures": 0, "errors": 0, "skipped": 0, "failing": [], "reports": []}
+
+        def run(argv, *args, **kwargs):
+            if argv[0] == "cargo":
+                ran.append(" ".join(argv))
+                if argv[1] == "update":
+                    lock = kwargs["cwd"] / "Cargo.lock"
+                    held = 'name = "rand"\nversion = "0.7.3"' if "rand = \"0.7\"" in (
+                        kwargs["cwd"] / "crates/ledger/Cargo.toml").read_text() else 'name = "rand"\nversion = "0.8.5"'
+                    lock.write_text(re.sub(r'name = "rand"\nversion = "[^"]+"', held, lock.read_text()))
+                return subprocess.CompletedProcess(argv, 0, "")
+            if argv[0] == "sh":
+                turns.append(argv[-4])
+                model(kwargs["cwd"] / "target/merge")
+                return subprocess.CompletedProcess(argv, 0)
+            return real(argv, *args, **kwargs)
+        called = self.root / "called"
+        called.write_text("")
+        with self.registries(), self.image(), patch.object(subprocess, "run", side_effect=run), \
+                patch.object(cargo, "test", return_value=passing), \
+                patch.object(self.watch, "build_env", return_value={"PATH": os.environ["PATH"], "CALLED": str(called)}):
+            self.watch.scan()
+            ticket = json.loads((self.repo / "scan/payments.json").read_text())
+            ticket["plan"] = [i for i in ticket["plan"] if i["ecosystem"] == "vendored crate"]
+            try:
+                self.watch.make_patch(ticket)
+                return ticket, self.watch.candidate(ticket), turns, ran, called.read_text().splitlines()
+            finally:
+                self.turns, self.calls = turns, called.read_text().splitlines()
+
+    def test_a_vendored_crate_moves_by_the_repositorys_own_script(self):
+        """Its present and its new release downloaded by the image's cargo, the
+        script run for exactly the plan, the model merging what it stopped at,
+        and the script, not the model, finishing."""
+        ticket, (work, paths, moves), turns, ran, calls = self.carrying(lambda merge: merge.write_text("merged\n"))
+        self.assertEqual([(i["package"], i["installed"], i["version"], i["paths"]) for i in ticket["plan"]],
+                         [("rand", "0.7.3", "0.8.5", ["vendor/rand/Cargo.toml"])])
+        self.assertEqual(calls, ["rand=0.8.5", "rand=0.8.5"])
+        self.assertEqual(ran[:2], ["cargo info --quiet --registry crates-io rand@0.7.3",
+                                   "cargo info --quiet --registry crates-io rand@0.8.5"])
+        self.assertEqual(len(turns), 1)
+        self.assertIn("conflict in target/merge", turns[0])
+        self.assertEqual(paths, ["Cargo.lock", "changes/1.patch", "crates/ledger/Cargo.toml", "vendor/rand/Cargo.toml",
+                                 "vendor/rand/configure", "vendor/rand/old.rs"])
+        self.assertIn('rand = "0.8"', (work / "crates/ledger/Cargo.toml").read_text())
+        self.assertIn({"package": "rand", "from": "0.7.3", "to": "0.8.5", "why": "planned"}, moves)
+
+    def test_a_vendored_crate_whose_changes_do_not_merge_moves_nothing(self):
+        with self.assertRaisesRegex(SystemExit, r"(?s)could not be brought onto rand 0\.8\.5:.*conflict in target/merge"):
+            self.carrying(lambda merge: None)
+        self.assertEqual((len(self.turns), len(self.calls)), (1, 2), "asked once, tried again once")
+
+    def test_a_vendored_crate_no_script_moves_is_left_as_it_is(self):
+        self.rust()
+        self.project_more({"Cargo.toml": '[workspace]\n[patch.crates-io]\nrand = { path = "vendor/rand" }\n',
+                           "vendor/rand/Cargo.toml": '[package]\nname = "rand"\nversion = "0.7.3"\n'})
+        self.assertNotIn(self.watch.VENDORED, self.watch.ecosystems.detected(self.repo))
+        self.assertFalse(self.watch.VENDORED.writes("vendor/rand/Cargo.toml"))
 
     def test_cargos_versions_are_in_semvers_order(self):
         cargo = self.watch.ecosystems.ECOSYSTEMS["crates.io"]

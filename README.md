@@ -106,6 +106,7 @@ Its inputs, all optional:
 | --- | --- |
 | `untested` | Packages of a Cargo workspace to leave out of the tests, such as `'["needs-root"]'`. The pull request names them |
 | `held` | Dependencies to keep below a release for now, and why. Every report and pull request lists them |
+| `vendored` | The script that moves crates you carry with your own changes, and the folders it writes. See below |
 | `maven-repository` | Your mirror of Maven Central |
 | `kind` | `mirrors` for a repository that runs Brokkr's [mirror sync](https://github.com/evan-hines-js/brokkr/tree/main/examples/mirrors). It then patches each mirror whose entry in `mirrors.json` has `watch`, for advisories only |
 | `trees` | Pinned source trees your build reads beside the repository. `watch.py` describes the format |
@@ -117,6 +118,15 @@ For example, to keep one dependency back:
     with:
       held: '{"reqwest": {"below": "0.13.0", "why": "our proxy needs the old TLS setup"}}'
 ```
+
+If you carry changed copies of published crates under `[patch.crates-io]`, name your script that brings those changes onto a new release:
+
+```yaml
+    with:
+      vendored: '{"run": "scripts/update-vendor.py", "writes": ["patches", "vendor"]}'
+```
+
+It is run as `scripts/update-vendor.py CRATE=VERSION...`, with the published crates already in Cargo's download cache. Where a change no longer fits, it leaves conflict markers, prints which files hold them and exits with an error. Your AI provider resolves those, and the script is run again to finish. A change is never left out to get there.
 
 Set these for the repository:
 
