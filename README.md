@@ -73,6 +73,7 @@ Once a day, the update watch compares your dependencies with [OSV](https://osv.d
 - **What you depend on** moves to its newest release, major versions included.
 - **What that pulls in** follows, as far as your dependencies allow.
 - **Your Rust toolchain and Git submodules** move to their newest release too.
+- **Your Dockerfiles** get the newest base images, and the newest releases of the tools they download. See [below](#dockerfiles).
 
 Every lockfile in the repository is covered. Scripts make the changes. Your AI provider is asked only when your tests then fail, or a new version needs your code or its features changed, and it reviews the result. When there is nothing to update, no AI runs.
 
@@ -129,6 +130,22 @@ If you carry changed copies of published crates under `[patch.crates-io]`, name 
 ```
 
 It is run as `scripts/update-vendor.py CRATE=VERSION...`, with the published crates already in Cargo's download cache. Where a change no longer fits, it leaves conflict markers, prints which files hold them and exits with an error. Your AI provider resolves those, and the script is run again to finish. A change is never left out to get there.
+
+### Dockerfiles
+
+Every `Dockerfile` and `Containerfile` in the repository is read:
+
+- **Base images** move to the newest tag of the same form: `golang:1.26.9-bookworm` to `golang:1.27.5-bookworm`. They never go past what the publisher calls `latest`, so you don't get a preview. A pinned digest is refreshed too.
+- **Tools** from a GitHub release or a `git clone --branch` move to the newest tag. If you pin a checksum or a commit, it moves too, but only when your current one matches the current download.
+
+For a download from anywhere else, name the Git repository that tags its releases:
+
+```dockerfile
+# releases: https://gitlab.torproject.org/tpo/core/tor
+ARG TOR_VERSION=0.4.9.17
+```
+
+The images themselves are not built here, so let your own checks on the pull request build them. Anything that can't be moved safely is named in the report and left as it is. That includes a new Debian release, which changes the packages you install. To stay on an older image on purpose, use `held`.
 
 Set these for the repository:
 

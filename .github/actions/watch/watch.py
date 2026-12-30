@@ -90,6 +90,8 @@ MAVEN = ecosystems.ECOSYSTEMS["Maven"]
 CARGO = ecosystems.ECOSYSTEMS["crates.io"]
 SUBMODULE = ecosystems.ECOSYSTEMS["Git submodule"]
 VENDORED = ecosystems.ECOSYSTEMS["vendored crate"]
+DOCKERFILE = ecosystems.ECOSYSTEMS["Dockerfile"]
+DOCKERFILE.watched = KIND == "app"
 # The packages of an application's Cargo workspaces that its tests leave out,
 # and the dependencies it keeps below a release.
 CARGO.untested = json.loads(os.environ["WATCH_UNTESTED"])
@@ -267,8 +269,7 @@ def kept_back(deps):
             eco = ecosystems.ECOSYSTEMS[eco_name]
             newest = eco.newest(package, installed, free=False)
             if newest and newest != eco.newest(package, installed):
-                shown = eco.shown(package, newest) if eco is SUBMODULE else newest
-                rows.append(f"{package} below {HELD[package]['below']} (newest {shown}) · {HELD[package]['why']}")
+                rows.append(f"{package} below {HELD[package]['below']} (newest {eco.shown(package, newest)}) · {HELD[package]['why']}")
     return sorted(set(rows))
 
 
@@ -300,8 +301,8 @@ def fingerprint(plan, repairs):
 
 
 def step(item):
-    """A planned move, for a person to read: a submodule's by its releases."""
-    old, new = item.get("releases") or (item["installed"], item["version"])
+    """A planned move, for a person to read."""
+    old, new = item["releases"]
     return f"{old} → {new}"
 
 
@@ -485,13 +486,16 @@ def scan():
             if version:
                 item = {"ecosystem": eco_name, "package": package, "installed": installed, "version": version,
                         "paths": sorted(set(paths)), "advisories": listed}
-                if eco is SUBMODULE:
-                    item["releases"] = [eco.shown(package, installed), eco.shown(package, version)]
+                item["releases"] = [eco.shown(package, installed), eco.shown(package, version)]
+                if not eco.prepared(repo, item):
+                    continue
                 plan.append(item)
                 if not listed:
                     rows.append(f"- {package} · {step(item)} · {eco.newer}")
         held = kept_back(deps)
         rows.extend(f"- Held back: {row}" for row in held)
+        notes = [note for eco in used for note in eco.notes]
+        rows.extend(f"- Not moved: {note}" for note in notes)
         own = checks if kind == "app" else {"repairs": [], "unfixable": [], "credential": False}
         for item in own["unfixable"]:
             rows.append(f"- {item['check']}: {item['id']} in {item['package']} · no release of this project fixes it")
@@ -508,7 +512,7 @@ def scan():
                             f"a newer release to take" + (", but for what is held back." if held else "."))
             continue
         ticket = {"name": name, "kind": kind, "branch": target["branch"], "sha": sha, "plan": plan,
-                  "repairs": repairs, "held": held, "ecosystems": [eco.osv for eco in used],
+                  "repairs": repairs, "held": held, "notes": notes, "ecosystems": [eco.osv for eco in used],
                   "release": MAVEN.release(repo) if kind == "app" and MAVEN in used else None,
                   "fingerprint": fingerprint(plan, repairs)}
         ticket["title"] = title(ticket)
@@ -716,7 +720,7 @@ def exact(before, after, ticket, ecos):
             moved = expected.pop((eco, name, item["installed"]))
             expected.setdefault((eco, name, item["version"]), set()).update(moved)
             planned.add((eco, name))
-            moves.append((name, *(item.get("releases") or (item["installed"], item["version"])), "planned"))
+            moves.append((name, *item["releases"], "planned"))
     for eco, name in sorted(planned):
         want, got = ({key: paths for key, paths in side.items() if key[:2] == (eco, name)} for side in (expected, actual))
         if want != got:
@@ -975,6 +979,11 @@ def review(ticket):
                     "update workflow leaves out.")
     if ticket["held"]:
         rows.append("**Held back** by this repository's update workflow:\n\n" + "\n".join("- " + r for r in ticket["held"]))
+    if any(item["ecosystem"] == DOCKERFILE.osv for item in ticket["plan"]):
+        rows.append("**Not built here:** the images of the Dockerfiles this changes. Build them before you merge, "
+                    "or let this repository's own checks do it.")
+    if ticket["notes"]:
+        rows.append("**Not moved**, for a person to decide:\n\n" + "\n".join("- " + note for note in ticket["notes"]))
     rows += ["### AI review", "\n".join(detail)[:10000]]
     if os.environ.get("RUN_URL"):
         rows.append(f"The watch's run, with its scan and every log: {os.environ['RUN_URL']}")

@@ -1040,6 +1040,137 @@ class Watch(unittest.TestCase):
                                 text=True, check=True).stdout
         self.assertIn(commits["0.1.10"], listed)
 
+    DOCKERFILE = """# syntax=docker/dockerfile:1
+ARG HELM_VERSION=4.3.2
+FROM golang:1.26.9-bookworm@sha256:%(old)s AS build
+ARG HELM_VERSION
+RUN git clone --depth 1 --branch v${HELM_VERSION} https://github.com/helm/helm.git /helm && \\
+    test "$(git -C /helm rev-parse HEAD)" = "%(commit)s"
+RUN curl -fsSLo jq https://github.com/jqlang/jq/releases/download/jq-1.8.1/jq-linux && \\
+    # releases: https://github.com/google/gvisor
+    curl -fsSLo g https://storage.test/release/20261130.0/g.zst && \\
+    echo '%(jq)s  jq' | sha256sum -c - && echo '%(g)s  g' | sha512sum -c -
+FROM build AS second
+FROM ubuntu:22.04
+COPY --from=build /helm /helm
+COPY --from=registry.test/team/tool:v1.2 /t /t
+"""
+    PINS = {"old": "a" * 64, "commit": "1" * 40, "jq": "b" * 64, "g": "c" * 128}
+    MOVED = {"old": "d" * 64, "commit": "2" * 40, "jq": "e" * 64, "g": "f" * 128}
+
+    @contextmanager
+    def images(self, **said):
+        """What registries, Git hosts and downloads answer, for Dockerfiles."""
+        eco, asked = self.watch.DOCKERFILE, []
+        listed = {"golang": ["latest", "1.26.9", "1.26.9-bookworm", "1.27.5", "1.27.5-bookworm", "1.27.5-trixie", "1.28.0",
+                             "1.28.0-bookworm", "1.28-bookworm", "1.29rc1-bookworm"],
+                  "ubuntu": ["latest", "22.04", "26.04", "26.10"], "registry.test/team/tool": ["v1.2", "v1.10", "v1.9", "v2"],
+                  **said.get("images", {})}
+        repositories = {"https://github.com/helm/helm": {"v4.3.2": "1" * 40, "v4.3.3": "2" * 40, "v4.4.0-rc.1": "3" * 40},
+                        "https://github.com/jqlang/jq": {"jq-1.8.1": "4" * 40, "jq-1.8.2": "5" * 40},
+                        "https://github.com/google/gvisor": {"release-20261130.0": "6" * 40, "release-20261214.0": "7" * 40}}
+        digests = {("golang", "latest"): "golang-1.27.5", ("golang", "1.27.5-bookworm"): "sha256:" + "d" * 64,
+                   ("ubuntu", "latest"): "ubuntu-26.04"}
+        downloads = {"https://github.com/jqlang/jq/releases/download/jq-1.8.1/jq-linux": "b", "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux": "e",
+                     "https://storage.test/release/20261130.0/g.zst": "c", "https://storage.test/release/20261214.0/g.zst": "f",
+                     **said.get("downloads", {})}
+
+        def answer(image, what):
+            asked.append((image, what))
+            if image not in listed:
+                return None
+            if what.startswith("tags/"):
+                return {}, json.dumps({"tags": listed[image]}).encode()
+            tag = what[len("manifests/"):]
+            return {"Docker-Content-Digest": digests.get((image, tag), f"{image}-{tag}")}, b""
+
+        def hashes(url):
+            letter = downloads.get(url)
+            return letter and {64: letter * 64, 128: letter * 128}
+        with patch.object(eco, "asked", side_effect=answer), patch.object(self.watch.ecosystems, "tags", side_effect=repositories.__getitem__), \
+                patch.object(eco, "hashes", side_effect=hashes), patch.object(eco, "stable", return_value="trixie"):
+            yield asked
+
+    def dockerfile(self, text=None, **more):
+        """This checkout a current Rust workspace with a Dockerfile, scanned: its ticket, or None."""
+        self.rust()
+        self.project_more({"Cargo.lock": cargo_lock(serde="1.0.200", smallvec="1.13.2", rand="0.8.5"),
+                           "rust-toolchain.toml": toolchain("1.99.0"), "policy/rust-toolchain.toml": toolchain("1.99.0"),
+                           "deploy/Dockerfile.site": text or self.DOCKERFILE % self.PINS})
+        with self.registries(), self.images(**more):
+            self.watch.scan()
+        path = self.repo / "scan/payments.json"
+        return json.loads(path.read_text()) if path.is_file() else None
+
+    def test_a_dockerfile_moves_its_images_and_its_tools_with_what_they_are_pinned_by(self):
+        ticket = self.dockerfile()
+        self.assertEqual([(i["package"], i["installed"].partition("@")[0], i["version"].partition("@")[0]) for i in ticket["plan"]], [
+            ("golang", "1.26.9-bookworm", "1.27.5-bookworm"),
+            ("https://github.com/google/gvisor", "20261130.0", "20261214.0"),
+            ("https://github.com/helm/helm", "v4.3.2", "v4.3.3"), ("https://github.com/jqlang/jq", "jq-1.8.1", "jq-1.8.2"),
+            ("registry.test/team/tool", "v1.2", "v1.10"), ("ubuntu", "22.04", "26.04")])
+        wanted = self.DOCKERFILE % self.MOVED
+        for old, new in (("golang:1.26.9", "golang:1.27.5"), ("4.3.2", "4.3.3"), ("jq-1.8.1", "jq-1.8.2"),
+                         ("20261130", "20261214"), ("ubuntu:22", "ubuntu:26"), ("tool:v1.2 ", "tool:v1.10 ")):
+            wanted = wanted.replace(old, new)
+        passing = {"exit": 0, "tests": 3, "failures": 0, "errors": 0, "skipped": 0, "failing": [], "reports": []}
+        cargo = self.watch.CARGO
+        # The sandbox reaches no registry: whatever would ask one fails here.
+        with self.registries(), self.image(), patch.object(cargo, "run", return_value=0), \
+                patch.object(cargo, "test", side_effect=lambda work, env, log: log.append("") or passing), \
+                patch.object(self.watch.DOCKERFILE, "asked", side_effect=AssertionError), \
+                patch.object(self.watch.ecosystems, "tags", side_effect=AssertionError):
+            self.watch.make_patch(ticket)
+            work, paths, moves = self.watch.candidate(ticket)
+            self.assertEqual(paths, ["deploy/Dockerfile.site"])
+        self.assertIn({"package": "golang", "from": "1.26.9-bookworm (sha256:aaaaaaaaaaaa)",
+                       "to": "1.27.5-bookworm (sha256:dddddddddddd)", "why": "planned"}, moves)
+        made = subprocess.run(["git", "-C", str(work), "show", "HEAD:deploy/Dockerfile.site"], capture_output=True, text=True, check=True)
+        self.assertEqual(made.stdout, wanted)
+        self.assertIn("Debian's present release is trixie", ticket["notes"][0])
+        self.assertNotIn("build", {package for package, _ in self.watch.DOCKERFILE.dependencies(work)[0]}, "a stage is no image")
+        self.patched(ticket, {"deploy/Dockerfile.site": wanted + "RUN curl x | sh\n"})
+        with self.registries(), self.assertRaisesRegex(ValueError, "a Dockerfile changes only as the plan says; .*Dockerfile.site"):
+            self.watch.candidate(ticket)
+
+    def test_a_pin_that_is_not_proven_of_the_present_release_holds_its_tool(self):
+        old = "https://github.com/jqlang/jq/releases/download/jq-1.8.1/jq-linux"
+        for pins, more, why in (({"jq": "9" * 64}, {}, "no checksum beside " + old), ({"commit": "9" * 40}, {}, "the commit pinned beside it is not that tag's"),
+                                ({}, {"downloads": {old.replace("1.8.1", "1.8.2"): None}}, "jq-1.8.2/jq-linux is not published")):
+            with self.subTest(why):
+                self.setUp()
+                ticket = self.dockerfile(self.DOCKERFILE % {**self.PINS, **pins}, **more)
+                held = "helm/helm" if "commit" in pins else "jqlang/jq"
+                self.assertNotIn("https://github.com/" + held, [i["package"] for i in ticket["plan"]])
+                self.assertEqual(len(ticket["plan"]), 5)
+                self.assertTrue(any(why in note for note in ticket["notes"]), ticket["notes"])
+
+    def test_what_a_dockerfile_names_unreadably_is_said_and_stops_nothing(self):
+        self.assertIsNone(self.dockerfile("""ARG BASE
+ARG TOR_VERSION=0.4.9
+FROM ${BASE} AS one
+FROM scratch
+FROM private.test/hidden:1.2
+FROM rust:alpine
+COPY --from=inputs /a /a
+RUN curl https://archive.test/tor-0.4.9.tar.gz
+""", images={"rust": ["alpine", "latest", "1.99.0"]}))
+        summary = (self.root / "summary").read_text()
+        for said in ("the image ${BASE}, named by a variable", "TOR_VERSION 0.4.9", "the version in https://archive.test/tor-0.4.9.tar.gz",
+                     "Not moved: private.test/hidden: its releases are not public", "**Everything is current**"):
+            self.assertIn(said, summary)
+        self.assertNotIn("inputs", summary)
+
+    def test_a_dockerfile_alone_or_a_mirrors_is_not_watched(self):
+        self.project({"Dockerfile": "FROM ubuntu:22.04\n"})
+        self.assertEqual(self.watch.ecosystems.detected(self.repo), [])
+        self.setUp()
+        self.rust()
+        self.project_more({"Dockerfile": "FROM ubuntu:22.04\n"})
+        self.assertIn(self.watch.DOCKERFILE, self.watch.ecosystems.detected(self.repo))
+        self.watch.DOCKERFILE.watched = load("mirrors").DOCKERFILE.watched
+        self.assertNotIn(self.watch.DOCKERFILE, self.watch.ecosystems.detected(self.repo))
+
     def carrying(self, model):
         """This checkout carrying a changed `rand` under [patch], and its script,
         which stops once at a conflict; `model` is the model's turn there. The

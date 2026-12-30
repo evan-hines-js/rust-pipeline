@@ -12,12 +12,15 @@ rest read their public registries: npm reads registry.npmjs.org, pip reads pypi.
 toolchain is one more dependency (Toolchain): the release every
 rust-toolchain.toml pins, against Rust's newest stable release. So is a Git
 submodule (Submodule), against the newest release its repository tags, and a
-crate the repository carries with patches of its own (Vendored).
+crate the repository carries with patches of its own (Vendored), and what a
+Dockerfile names: its base images and the tools it downloads (Dockerfile).
 
 An ecosystem whose change is mechanical makes it itself (apply): Cargo moves
 Cargo.toml's requirements and the lockfile, Toolchain rewrites the channel,
-Submodule moves the commit, Vendored runs the repository's own script. What it
+Submodule moves the commit, Vendored runs the repository's own script,
+Dockerfile makes the edits its scan worked out. What it
 cannot make, a model does: the rest of the plan, and every repair."""
+import hashlib
 import json
 import os
 import re
@@ -67,6 +70,21 @@ def fetched(url):
         if missing.code == 404:
             return None
         raise
+
+
+@cache
+def tags(repository):
+    """{tag: commit} of a Git repository read over https; an annotated tag's own commit."""
+    if not repository.startswith("https://"):
+        raise ValueError(f"a repository's releases are read over https, not {repository}")
+    listed = subprocess.run(["git", "ls-remote", "--tags", repository], check=True, capture_output=True, text=True).stdout
+    found = {}
+    for row in listed.splitlines():
+        commit, _, ref = row.partition("\t")
+        tag = ref[len("refs/tags/"):]
+        if tag.endswith("^{}") or tag not in found:
+            found[tag.replace("^{}", "")] = commit
+    return found
 
 
 def junit(reports):
@@ -120,6 +138,8 @@ class Ecosystem:
     # needs. Such an ecosystem checks a patch of its own (state, changes)
     # against what its resolver may do.
     resolves = False
+    # What the scan found that it does not move, and why, for a person to read.
+    notes = ()
     # What the caller keeps below a release, in any ecosystem: {package: {"below": release, "why": reason}}.
     held = {}
 
@@ -151,6 +171,15 @@ class Ecosystem:
     def release(self, repo):
         """The project's own version, when its update must move it on to publish."""
         return None
+
+    def shown(self, package, version):
+        """A version, for a person to read."""
+        return version
+
+    def prepared(self, repo, item):
+        """Whether the planned item can be made, with what only the scan can
+        look up for it added: the sandbox that makes it reaches no more than it needs."""
+        return True
 
     def takes_newest(self, repo, package, installed):
         """Whether an application moves this coordinate to its newest release
@@ -946,17 +975,8 @@ class Submodule(Ecosystem):
 
     @cache
     def releases(self, package):
-        """{release: commit} the repository tags; an annotated tag's own commit."""
-        if not package.startswith("https://"):
-            raise ValueError(f"a submodule is read over https, not {package}")
-        listed = subprocess.run(["git", "ls-remote", "--tags", package], check=True, capture_output=True, text=True).stdout
-        found = {}
-        for row in listed.splitlines():
-            commit, _, ref = row.partition("\t")
-            tag = self.TAG.fullmatch(ref[len("refs/tags/"):].replace("^{}", ""))
-            if tag and (ref.endswith("^{}") or tag[1] not in found):
-                found[tag[1]] = commit
-        return found
+        """{release: commit} the repository tags."""
+        return {self.TAG.fullmatch(tag)[1]: commit for tag, commit in tags(package).items() if self.TAG.fullmatch(tag)}
 
     def newest(self, package, installed, compatible=False, free=True):
         """The newest release's commit, or None at it, or past it, or at no release."""
@@ -1060,13 +1080,391 @@ class Vendored(Ecosystem):
         return [i for i in plan if i not in made]
 
 
+class Dockerfile(Ecosystem):
+    """What a repository's Dockerfiles name by version:
+
+    - A base image (FROM, COPY --from), by its tag, its digest or both. It
+      moves to the newest tag of the same form (1.26.9-slim to 1.27.5-slim),
+      never past the release its publisher calls `latest`; a digest is then
+      that tag's present one. The registry is asked as anybody.
+    - A tool, by the tag of the Git repository it comes from: a download of a
+      GitHub release, a `git clone --branch`, or, for a download from anywhere
+      else, the repository named above it in a comment, `# releases: https://...`.
+      It moves to the newest tag of the same form. A checksum of the download
+      moves with it only where the present one is proven the present download's,
+      and a pinned commit where it is the present tag's.
+
+    A version may be written in place or as an ARG's or ENV's default. The scan
+    works out every edit, and a patch may make those and no other. No image is
+    built here, and a distribution's own next release changes the packages an
+    image installs and its C library: that one is named, for a person."""
+    osv = "Dockerfile"
+    test_command = None
+    advised = False
+    resolves = True
+    # Whether they are read: an application's are, a mirror's are its upstream's.
+    watched = False
+    FILE = re.compile(r"(?:Dockerfile|Containerfile)(?:\.(?!dockerignore$)[\w.-]+)?|[\w.-]+\.(?i:dockerfile)")
+    editable = re.compile(r"(?:[\w.-]+/)*(?:" + FILE.pattern + ")")
+    NUMBER = r"\d+(?:\.\d+)*"
+    TAG = re.compile(rf"(\D*?)({NUMBER})((?:-.*)?)")
+    VARIABLE = re.compile(r"\$(?:\{(\w+)\}|(\w+))")
+    URL = re.compile(r"https://[^\s\"'\\;|&)]+")
+    RELEASE = re.compile(r"(https://github\.com/[\w.-]+/[\w.-]+)/(?:releases/download/|archive/(?:refs/tags/)?)(.+?)(?:/|\.tar\.gz$|\.zip$)")
+    CLONE = re.compile(r"\bgit\s+clone\b[^;&|]*?--branch[ =][\"']?([^\s\"']+)[\"']?[^;&|]*?(https://[^\s\"']+)")
+    NAMED = re.compile(r"^\s*#\s*releases:\s*(https://\S+)\s*$")
+    CHECKSUM = re.compile(r"(?<![\w@])(?:sha(?:256|512):)?([0-9a-f]{128}|[0-9a-f]{64}|[0-9a-f]{40})(?!\w)")
+    MANIFEST = ("application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, "
+                "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json")
+    # Debian's releases before its present one, as image tags name them.
+    PAST = ("buster", "bullseye", "bookworm")
+    DEBIAN = "https://deb.debian.org/debian/dists/stable/Release"
+
+    def __init__(self):
+        self.notes = []
+
+    def files(self, repo):
+        return [path for path in own_files(repo, "*") if self.FILE.fullmatch(path.rsplit("/", 1)[-1])]
+
+    def detect(self, repo):
+        return self.watched and bool(self.files(repo))
+
+    @staticmethod
+    def instructions(text):
+        """[(its lines' numbers, its text on one line, the repository a comment names for it)]"""
+        found, at, parts, named = [], [], [], None
+        for number, line in enumerate(text.splitlines()):
+            said = Dockerfile.NAMED.match(line)
+            named = said[1] if said else named
+            if line.lstrip().startswith("#") or not line.strip():
+                continue
+            at.append(number)
+            parts.append(line.rstrip().rstrip("\\"))
+            if not line.rstrip().endswith("\\"):
+                found.append((at, " ".join(parts).strip(), named))
+                at, parts, named = [], [], None
+        return found
+
+    @staticmethod
+    def defaults(instructions):
+        """{name: value} of every ARG and ENV with one value in the whole file."""
+        found = {}
+        for _, text, _ in instructions:
+            if re.match(r"(?i)(ARG|ENV)\s", text):
+                for name, value in re.findall(r"(\w+)=[\"']?([^\s\"']*)", text):
+                    found.setdefault(name, set()).add(value)
+        return {name: values.pop() for name, values in found.items() if len(values) == 1}
+
+    def expanded(self, text, values):
+        return self.VARIABLE.sub(lambda m: values.get(m[1] or m[2], m[0]), text)
+
+    def uses(self, text):
+        """What one Dockerfile names: [{package, installed, lines, raw}], raw the
+        text that says its version, on one of those lines or in a variable's
+        default; and what is not read."""
+        instructions = self.instructions(text)
+        values, stages, found, unread, known = self.defaults(instructions), set(), [], [], set()
+        for lines, said, named in instructions:
+            image = re.match(r"(?i)FROM\s+(?:--\S+\s+)*(\S+)(?:\s+AS\s+(\S+))?", said) \
+                or re.match(r"(?i)COPY\s+(?:--\S+\s+)*?--from=(\S+)()", said)
+            if image:
+                raw, ref = image[1], self.expanded(image[1], values)
+                copied = said[:4].upper() == "COPY"
+                name, digest = ref.partition("@")[::2]
+                if ref.lower() not in stages | {"scratch"} and not (copied and not re.search("[:@/]", ref)) and not ref.isdigit():
+                    last = name.rsplit("/", 1)[-1]
+                    tag = last.partition(":")[2]
+                    if raw != ref or "$" in ref:
+                        unread.append(f"the image {raw}, named by a variable")
+                    else:
+                        found.append({"package": name[:len(name) - len(tag) - 1] if tag else name,
+                                      "installed": tag + ("@" + digest if digest else ""), "lines": lines, "raw": raw})
+                if image[2]:
+                    stages.add(image[2].lower())
+                continue
+            sources = [(repository, tag, tag) for tag, repository in self.CLONE.findall(said)]
+            urls = self.URL.findall(said)
+            for url in urls:
+                release = self.RELEASE.match(url)
+                if release:
+                    sources.append((release[1], release[2], release[2]))
+            if named:
+                default = re.match(r"(?i)(?:ARG|ENV)\s+(\w+)=", said)
+                raw = f"${{{default[1]}}}" if default else next(
+                    (m[0] for url in urls if not self.RELEASE.match(url) and "$" not in url
+                     for m in re.finditer(r"\d+(?:\.\d+)+", url)), None)
+                if raw:
+                    sources.append((named, raw, raw))
+                else:
+                    unread.append(f"the releases of {named}: no version under that comment")
+            for repository, raw, tag in sources:
+                tag = self.expanded(tag, values)
+                known.update(a or b for a, b in self.VARIABLE.findall(raw))
+                if "$" in tag or not re.search(self.NUMBER + "$", tag):
+                    unread.append(f"{repository} at {raw}")
+                    continue
+                item = {"package": re.sub(r"(\.git)?/?$", "", repository), "installed": tag, "lines": lines, "raw": raw}
+                if item not in found:
+                    found.append(item)
+            for url in urls:
+                if re.search(r"\d+\.\d+", url) and not self.RELEASE.match(url) and not named \
+                        and not any(url.startswith(r) for r, _, _ in sources):
+                    unread.append(f"the version in {url}")
+        unread += [f"{name} {value}" for name, value in values.items()
+                   if name.endswith("VERSION") and re.fullmatch("v?" + self.NUMBER, value) and name not in known]
+        return found, unread
+
+    def dependencies(self, repo):
+        found, unresolved = {}, []
+        for path in self.files(repo):
+            uses, unread = self.uses((Path(repo) / path).read_text())
+            for use in uses:
+                paths = found.setdefault((use["package"], use["installed"]), [])
+                paths += [path] if path not in paths else []
+            unresolved += [f"{path} — {what}" for what in dict.fromkeys(unread)]
+        return found, unresolved
+
+    def compare(self, left, right):
+        return super().compare(left.partition("@")[0], right.partition("@")[0])
+
+    def shown(self, package, version):
+        tag, digest = version.partition("@")[::2]
+        return " ".join(part for part in (tag, digest and f"({digest[:19]})") if part) or "latest"
+
+    def note(self, text):
+        if text not in self.notes:
+            self.notes.append(text)
+
+    # A registry's answers. An image it does not show to anybody is None.
+
+    @staticmethod
+    @cache
+    def bearer(challenge):
+        said = dict(re.findall(r'(\w+)="([^"]*)"', challenge))
+        reply = json.loads(answered(Request(
+            f"{said['realm']}?service={quote(said.get('service', ''))}&scope={quote(said.get('scope', ''))}",
+            headers={"User-Agent": AGENT})))
+        return reply.get("token") or reply["access_token"]
+
+    @cache
+    def asked(self, image, what):
+        """(headers, body) the image's registry answers, or None."""
+        host, _, name = image.partition("/")
+        if not name or not re.search(r"[.:]|^localhost$", host):
+            host, name = "registry-1.docker.io", image if name else "library/" + image
+        host = "registry-1.docker.io" if host == "docker.io" else host
+        url, method = f"https://{host}/v2/{name}/{what}", "HEAD" if what.startswith("manifests/") else "GET"
+        headers = {"User-Agent": AGENT, "Accept": self.MANIFEST if method == "HEAD" else "application/json"}
+        for wait in (2, 10, None):
+            try:
+                with urlopen(Request(url, headers=headers, method=method), timeout=60) as reply:
+                    return reply.headers, reply.read()
+            except HTTPError as refused:
+                challenge = refused.headers.get("WWW-Authenticate", "")
+                if refused.code == 401 and challenge.startswith("Bearer ") and "Authorization" not in headers:
+                    try:
+                        headers["Authorization"] = "Bearer " + self.bearer(challenge)
+                    except HTTPError:
+                        return None
+                elif refused.code in (401, 403, 404):
+                    return None
+                elif wait is None or refused.code < 500:
+                    raise
+                else:
+                    time.sleep(wait)
+            except OSError:
+                if wait is None:
+                    raise
+                time.sleep(wait)
+        return None
+
+    @cache
+    def releases(self, package):
+        """Every tag: a repository's, or an image's; None where it shows them to nobody."""
+        if package.startswith("https://"):
+            try:
+                return list(tags(package))
+            except subprocess.CalledProcessError:
+                return None
+        found, what, seen = [], "tags/list?n=1000", set()
+        while what and what not in seen:
+            seen.add(what)
+            answer = self.asked(package, what)
+            if not answer:
+                return None
+            found += json.loads(answer[1]).get("tags") or []
+            following = re.search(r"tags/list\?[^>]*", answer[0].get("Link") or "")
+            what = following and following[0]
+        return found
+
+    def digest(self, image, tag):
+        answer = self.asked(image, "manifests/" + tag)
+        return answer and answer[0].get("Docker-Content-Digest")
+
+    @staticmethod
+    @cache
+    def stable():
+        """The name of Debian's present release."""
+        return re.search(rb"^Codename: (\w+)$", fetched(Dockerfile.DEBIAN), re.M)[1].decode()
+
+    def ahead(self, package, tag, free):
+        """The newest tag of the same form as `tag`, itself where there is none
+        newer. The same form: the same words around as many numbers."""
+        listed = self.releases(package)
+        if listed is None:
+            self.note(f"{package}: its releases are not public")
+            return tag
+        repository = package.startswith("https://")
+        form = self.TAG.fullmatch(tag)
+        if repository and form and tag not in listed:
+            # A version written without its tag's own words: 20261130.0 of release-20261130.0.
+            whole = next((t for t in listed if re.fullmatch(r"\D*" + re.escape(tag), t)), None)
+            if not whole:
+                self.note(f"{package}: none of its tags is {tag}")
+                return tag
+            form = self.TAG.fullmatch(whole)
+        if not form:
+            return tag
+        lead, number, rest = form.groups()
+        found = sorted((n for n in (t[len(lead):len(t) - len(rest)] for t in listed if t.startswith(lead) and t.endswith(rest))
+                        if re.fullmatch(self.NUMBER, n) and n.count(".") == number.count(".")), key=numbers, reverse=True)
+        latest = None if repository or "latest" not in listed else self.digest(package, "latest")
+        if latest:
+            # A publisher's `latest` is behind its previews and its shorter-lived releases.
+            called = next((n for n in found[:20] if lead + n in listed and self.digest(package, lead + n) == latest), None)
+            found = [n for n in found if not called or numbers(n) <= numbers(called)]
+        best = next((n for n in found if not free or self.free(package, n)), number)
+        return tag.replace(number, best) if numbers(best) > numbers(number) else tag
+
+    def newest(self, package, installed, compatible=False, free=True):
+        tag, digest = installed.partition("@")[::2]
+        past = next((name for name in self.PAST if name in re.split(r"\W", tag)), None)
+        if past and past != self.stable():
+            self.note(f"{package} {tag}: Debian's present release is {self.stable()}. The packages it installs and its C "
+                      "library change with it, so a person moves it")
+        best = self.ahead(package, tag, free) if tag else tag
+        if digest:
+            present = self.digest(package, best or "latest")
+            if not present:
+                self.note(f"{package} {tag or 'latest'}: its registry gives no digest for it")
+                return None
+            best += "@" + present
+        return best if best != installed else None
+
+    @staticmethod
+    @cache
+    def hashes(url):
+        """{length: checksum} of a download, or None where there is none."""
+        kinds = {64: hashlib.sha256(), 128: hashlib.sha512()}
+        try:
+            with urlopen(Request(url, headers={"User-Agent": AGENT}), timeout=60) as reply:
+                for part in iter(lambda: reply.read(1 << 20), b""):
+                    for kind in kinds.values():
+                        kind.update(part)
+        except HTTPError as missing:
+            if missing.code in (403, 404):
+                return None
+            raise
+        return {length: kind.hexdigest() for length, kind in kinds.items()}
+
+    def prepared(self, repo, item):
+        """The edits that make the move: [[path, line number, old, new]]."""
+        edits = []
+        for path in item["paths"]:
+            text = (Path(repo) / path).read_text()
+            for use in self.uses(text)[0]:
+                if (use["package"], use["installed"]) == (item["package"], item["installed"]):
+                    made = self.moved(text, use, item["version"])
+                    if made is None:
+                        return False
+                    edits += [[path, *edit] for edit in made if [path, *edit] not in edits]
+        item["edits"] = edits
+        return bool(edits)
+
+    def moved(self, text, use, version):
+        """The edits of one use, or None where what it needs cannot be proven."""
+        lines, package = text.splitlines(), use["package"]
+        if not package.startswith("https://"):
+            old = package + "".join((":" if not use["installed"].startswith("@") and use["installed"] else "", use["installed"]))
+            new = package + (":" if not version.startswith("@") else "") + version
+            return [[n, old, new] for n in use["lines"] if old in lines[n]]
+        instructions = self.instructions(text)
+        values = self.defaults(instructions)
+        old, new = (re.search(self.NUMBER + "$", tag)[0] for tag in (use["installed"], version))
+        names = [a or b for a, b in self.VARIABLE.findall(use["raw"])]
+        edits = [[n, f"{name}={quoted}{values[name]}", f"{name}={quoted}{values[name].replace(old, new)}"]
+                 for name in names if old in values[name] for n, line in enumerate(lines) for quoted in ("", '"', "'")
+                 if f"{name}={quoted}{values[name]}" in line]
+        after = {**values, **{name: values[name].replace(old, new) for name in names}}
+        for at, said, _ in instructions:
+            here = names and any((a or b) in names for a, b in self.VARIABLE.findall(said)) or at == use["lines"]
+            if not here:
+                continue
+            urls = [u for u in self.URL.findall(said) if (any((a or b) in names for a, b in self.VARIABLE.findall(u))
+                                                          if names else old in u)]
+            if not names:
+                edits += [[n, old, new] for n in at if old in lines[n] and (
+                    any(u in lines[n] for u in urls) or "--branch" in lines[n])]
+            pinned = set(self.CHECKSUM.findall(self.expanded(said, values)))
+            swaps = {}
+            commit = next((c for t, c in tags(package).items() if t.endswith(use["installed"]) and c in pinned), None)
+            if not commit and self.CLONE.search(said) and any(len(p) == 40 for p in pinned):
+                self.note(f"{package} {use['installed']} → {version}: the commit pinned beside it is not that tag's")
+                return None
+            if commit:
+                swaps[commit] = next(c for t, c in tags(package).items() if re.fullmatch(r"\D*" + re.escape(version), t))
+            for url in urls if any(len(p) > 40 for p in pinned) else ():
+                was, now = self.expanded(url, values), self.expanded(url if names else url.replace(old, new), after)
+                before = None if "$" in was else self.hashes(was)
+                mine = before and {length: value for length, value in before.items() if value in pinned}
+                if not mine:
+                    self.note(f"{package} {use['installed']} → {version}: no checksum beside {url} is that download's")
+                    return None
+                fresh = self.hashes(now)
+                if not fresh:
+                    self.note(f"{package} {use['installed']} → {version}: {now} is not published")
+                    return None
+                swaps.update({value: fresh[length] for length, value in mine.items()})
+            edits += [[n, was, now] for was, now in swaps.items() for n, line in enumerate(lines) if was in line]
+        return edits
+
+    @staticmethod
+    def edited(texts, plan):
+        """The Dockerfiles with the plan's edits made, each exactly where it was found."""
+        lines = {path: text.splitlines(keepends=True) for path, text in texts.items()}
+        for path, number, old, new in (edit for item in plan for edit in item["edits"]):
+            whole = re.compile(r"(?<![\w.])" + re.escape(old) + r"(?![\w]|\.\d)")
+            lines[path][number], made = whole.subn(lambda _: new, lines[path][number])
+            if not made:
+                raise ValueError(f"{path}:{number + 1} does not name {old}")
+        return {path: "".join(kept) for path, kept in lines.items()}
+
+    def state(self, work):
+        return {path: (Path(work) / path).read_text() for path in self.files(work)}
+
+    def apply(self, work, plan, env, log, refresh=False):
+        for path, text in self.edited(self.state(work), plan).items():
+            (Path(work) / path).write_text(text)
+        log.extend(f"Dockerfile: {i['package']} {i['installed']} → {i['version']} in {', '.join(i['paths'])}" for i in plan)
+        return []
+
+    def changes(self, before, after, plan, refresh):
+        if self.edited(before, plan) != after:
+            differ = sorted(path for path in {**before, **after} if self.edited(before, plan).get(path) != after.get(path))
+            raise ValueError("a Dockerfile changes only as the plan says; the patch differs in " + ", ".join(differ))
+        return [(i["package"], self.shown(i["package"], i["installed"]), self.shown(i["package"], i["version"]), "planned")
+                for i in plan]
+
+
 # The toolchain, the submodules and the vendored crates before Cargo: its
 # moves and tests are made on the new ones.
 CARGO = Cargo()
-ECOSYSTEMS = {e.osv: e for e in (Maven(), Npm(), PyPI(), Toolchain(), Submodule(), Vendored(CARGO), CARGO)}
+ECOSYSTEMS = {e.osv: e for e in (Maven(), Npm(), PyPI(), Toolchain(), Submodule(), Dockerfile(), Vendored(CARGO), CARGO)}
 # Manifests the watch knows of but does not read, named in the scan.
 UNWATCHED = {"go.mod": "Go", "Gemfile": "Bundler", "composer.json": "Composer"}
 
 
 def detected(repo):
-    return [e for e in ECOSYSTEMS.values() if e.detect(repo)]
+    """The ecosystems a repository uses: none where nothing of it has tests, which every update must pass."""
+    found = [e for e in ECOSYSTEMS.values() if e.detect(repo)]
+    return found if any(e.test_command is not None for e in found) else []
