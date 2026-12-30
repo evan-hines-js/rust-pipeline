@@ -29,7 +29,7 @@ while [ "$1" != "--" ]; do clean="$clean
 $1"; shift; done
 shift
 for name in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy \
-            SSL_CERT_FILE SSL_CERT_DIR NODE_EXTRA_CA_CERTS CURL_CA_BUNDLE REQUESTS_CA_BUNDLE; do
+            SSL_CERT_FILE SSL_CERT_DIR NODE_EXTRA_CA_CERTS CURL_CA_BUNDLE GIT_SSL_CAINFO REQUESTS_CA_BUNDLE; do
   eval "value=\${$name-}"
   if [ -n "$value" ]; then clean="$clean
 $name=$value"; fi

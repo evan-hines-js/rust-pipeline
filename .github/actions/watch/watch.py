@@ -137,10 +137,15 @@ def head(repo, ref="HEAD"):
     return git("-C", repo, "rev-parse", ref, capture=True).stdout.strip()
 
 
+# Where each kind of client a build may download with finds the certificates its machine trusts.
+CERTIFICATES = ("SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS",
+                "REQUESTS_CA_BUNDLE")
+
+
 def build_env():
     """A build's environment: no model, repository or runner credential."""
     return {key: value for key, value in os.environ.items() if
-            key in ("HOME", "PATH", "JAVA_HOME", "SSL_CERT_FILE", "SSL_CERT_DIR") or key.lower().endswith("_proxy")}
+            key in ("HOME", "PATH", "JAVA_HOME", *CERTIFICATES) or key.lower().endswith("_proxy")}
 
 
 def osv(path, body=None):

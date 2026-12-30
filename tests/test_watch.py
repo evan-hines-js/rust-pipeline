@@ -1093,6 +1093,15 @@ class Watch(unittest.TestCase):
             finally:
                 self.turns, self.calls = turns, called.read_text().splitlines()
 
+    def test_a_build_trusts_the_certificates_its_machine_does_and_holds_no_credential(self):
+        """A sandbox reads its traffic under its own certificate, and names
+        it in a variable for each kind of client a build may download with."""
+        trusted = {name: "/etc/sandbox/ca.pem" for name in (
+            "SSL_CERT_FILE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE")}
+        given = {**trusted, "PATH": "/usr/bin", "https_proxy": "http://proxy"}
+        with patch.dict(os.environ, {**given, "AI_API_KEY": "k", "GITHUB_TOKEN": "t"}, clear=True):
+            self.assertEqual(self.watch.build_env(), given)
+
     def test_a_vendored_crate_moves_by_the_repositorys_own_script(self):
         """Its present and its new release downloaded by the image's cargo, the
         script run for exactly the plan, the model merging what it stopped at,
