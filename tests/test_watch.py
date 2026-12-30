@@ -996,9 +996,10 @@ class Watch(unittest.TestCase):
                        '[ -f target/merge ] || echo "<<<<<<< ours" > target/merge\n'
                        'if grep -q "<<<<<<<" target/merge; then echo "conflict in target/merge"; exit 1; fi\n'
                        'sed -i.b s/0.7.3/0.8.5/ vendor/rand/Cargo.toml && rm vendor/rand/Cargo.toml.b vendor/rand/old.rs\n'
+                       'mkdir -p tools/target && echo "Signature: 8a477f597d28d172789f06886806bc55" > tools/target/CACHEDIR.TAG\n'
                        'echo new > vendor/rand/configure && chmod +x vendor/rand/configure && cp target/merge changes/1.patch\n'})
         (self.repo / "move.sh").chmod(0o755)
-        (self.repo / ".gitignore").write_text("target/\n")
+        (self.repo / ".gitignore").write_text("/target/\n")
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-qm", "a vendored crate")
         cargo, real, ran, turns = self.watch.CARGO, subprocess.run, [], []
@@ -1060,6 +1061,20 @@ class Watch(unittest.TestCase):
                            "vendor/rand/Cargo.toml": '[package]\nname = "rand"\nversion = "0.7.3"\n'})
         self.assertNotIn(self.watch.VENDORED, self.watch.ecosystems.detected(self.repo))
         self.assertFalse(self.watch.VENDORED.writes("vendor/rand/Cargo.toml"))
+
+    def test_what_a_build_leaves_never_reaches_the_patch(self):
+        """A nested workspace's target folder, which no .gitignore names; but
+        not a folder the project tracks, nor one merely called target."""
+        mark = "Signature: 8a477f597d28d172789f06886806bc55\n"
+        self.project({"kept/CACHEDIR.TAG": mark, "kept/data": "tracked"})
+        for name, text in {"tools/target/CACHEDIR.TAG": mark, "tools/target/debug/app": "built",
+                           "src/target/mod.rs": "new source", "other/CACHEDIR.TAG": "not the signature"}.items():
+            (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / name).write_text(text)
+        self.watch.without_builds(self.repo)
+        left = subprocess.run(["git", "-C", str(self.repo), "ls-files", "-co"], capture_output=True, text=True).stdout.split()
+        self.assertEqual(sorted(f for f in left if f.startswith(("kept", "tools", "src", "other"))),
+                         ["kept/CACHEDIR.TAG", "kept/data", "other/CACHEDIR.TAG", "src/target/mod.rs"])
 
     def test_cargos_versions_are_in_semvers_order(self):
         cargo = self.watch.ecosystems.ECOSYSTEMS["crates.io"]

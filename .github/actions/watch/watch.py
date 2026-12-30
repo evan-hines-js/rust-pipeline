@@ -592,6 +592,17 @@ def merged(ticket, work, plan, left, log, summary):
         left = VENDORED.apply(work, plan, build_env(), log)
 
 
+def without_builds(work):
+    """The checkout rid of what building it left that its .gitignore does not
+    name: each untracked folder its build tool marks as a cache
+    (https://bford.info/cachedir), as Cargo does every target folder."""
+    for tag in list(Path(work).rglob("CACHEDIR.TAG")):
+        folder = tag.parent
+        if tag.is_file() and tag.read_bytes().startswith(b"Signature: 8a477f597d28d172789f06886806bc55") \
+                and not git("-C", work, "ls-files", "--", folder.relative_to(work), capture=True).stdout:
+            shutil.rmtree(folder)
+
+
 def make_patch(ticket):
     """The plan applied: each ecosystem makes what it can itself (a
     requirement, a lockfile, a toolchain pin, a submodule's commit). Only where
@@ -630,6 +641,7 @@ def make_patch(ticket):
     if ticket["release"]:
         MAVEN.bump(work, ticket["release"], build_env())
     name, email = IDENTITY
+    without_builds(work)
     git("-C", work, "add", "-A")
     git("-C", work, "-c", f"user.name={name}", "-c", f"user.email={email}", "commit", "-qm", ticket["title"])
     with (PROPOSAL / "fix.patch").open("wb") as out:
