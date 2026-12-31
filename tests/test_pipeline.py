@@ -130,13 +130,13 @@ class Pipeline(unittest.TestCase):
     def test_the_deploy_job_verifies_on_the_issuer_and_the_pipelines_own_workflow(self):
         """The deploy job's first step verifies the image with cosign: the
         Brokkr's trusted root, the organization's issuer, and the signer, this
-        pipeline's workflow as published at a full ref or commit; then the
+        pipeline's workflow where Brokkr reads it, at a full ref or commit; then the
         predicate cosign verified must name this repository's run of the
         caller's workflow on this ref."""
         workflow = (SOURCE / rust_pipeline.WORKFLOW).read_text()
         verify = jobs_of(workflow)["deploy"].split("\n    steps:\n      - ")[1].split("\n      - ")[0] + "\n"
         self.assertTrue(verify.startswith("uses: evan-hines-js/rust-pipeline/.github/actions/verify@"), verify)
-        self.assertIn(f"signer: {rust_pipeline.REPOSITORY}/{rust_pipeline.WORKFLOW}\n", verify)
+        self.assertIn("signer: ${{ vars.PIPELINE_REPOSITORY || '%s' }}/%s\n" % (rust_pipeline.REPOSITORY, rust_pipeline.WORKFLOW), verify)
         for line in ("image: ${{ needs.image.outputs.image }}", "workflow: ${{ inputs.workflow }}",
                      "origin: ${{ vars.BROKKR_ORIGIN }}", "organization: ${{ vars.BROKKR_ORG }}"):
             self.assertIn(f"          {line}\n", verify)

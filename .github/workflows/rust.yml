@@ -367,9 +367,9 @@ jobs:
       - uses: evan-hines-js/rust-pipeline/.github/actions/verify@03b9075ec6e28215198ee2d0bb22e0fbc6b7e832 # this pipeline's actions
         with:
           image: ${{ needs.image.outputs.image }}
-          # This pipeline, by its address: the image job
-          # that signed is one of its jobs, at the commit its caller pins.
-          signer: evan-hines-js/rust-pipeline/.github/workflows/rust.yml
+          # This pipeline, whose image job signed, as Brokkr names it: by the
+          # repository it reads it from.
+          signer: ${{ vars.PIPELINE_REPOSITORY || 'evan-hines-js/rust-pipeline' }}/.github/workflows/rust.yml
           workflow: ${{ inputs.workflow }}
           origin: ${{ vars.BROKKR_ORIGIN }}
           organization: ${{ vars.BROKKR_ORG }}

@@ -55,6 +55,7 @@ If your Helm chart lives in the same repository as your code, set `chart` to its
 
 - Runners labeled `brokkr-build`, with rootless Buildah. Browser tests run on runners labeled `browser`.
 - The variables `REGISTRY`, `BROKKR_ORIGIN` and `BROKKR_ORG`.
+- If your Brokkr reads this pipeline from a mirror with another name: the variable `PIPELINE_REPOSITORY`, set for the organization, with that name. On Bitbucket it is `EVAN_HINES_JS/rust-pipeline`. Deploys check that this pipeline signed the image, and the signature carries that name.
 - To deploy: the variables `DEPLOYMENT_REPOSITORY` and `DEPLOYMENT_FILE`, and the secret `DEPLOYMENT_TOKEN`.
 - To update a running Kubernetes Deployment directly (`rollout`): the variables `KUBE_SERVER`, `KUBE_CA` and `KUBE_NAMESPACE`, and the secret `KUBE_TOKEN`.
 - The third-party actions the pipeline uses, such as `actions/checkout` and `sigstore/cosign-installer`, available from the same Git server.
