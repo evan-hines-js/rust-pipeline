@@ -31,7 +31,7 @@ jobs:
           HEAD: ${{ github.sha }}
         run: git diff --no-color "$BASE...$HEAD" > "$RUNNER_TEMP/pr.diff"
       - name: Review with opencode on the AI provider
-        uses: evan-hines-js/rust-pipeline/.github/actions/review@0000000000000000000000000000000000000000 # this pipeline's actions
+        uses: evan-hines-js/rust-pipeline/.github/actions/review@03b9075ec6e28215198ee2d0bb22e0fbc6b7e832 # this pipeline's actions
         with:
           do: ask
           diff: ${{ runner.temp }}/pr.diff
@@ -42,7 +42,7 @@ jobs:
           AI_API_KEY: ${{ secrets.AI_API_KEY }}
       - name: Post the review to the pull request
         # It posts with the job's checkout token, from its environment's git configuration.
-        uses: evan-hines-js/rust-pipeline/.github/actions/review@0000000000000000000000000000000000000000 # this pipeline's actions
+        uses: evan-hines-js/rust-pipeline/.github/actions/review@03b9075ec6e28215198ee2d0bb22e0fbc6b7e832 # this pipeline's actions
         with:
           do: post
           diff: ${{ runner.temp }}/pr.diff

@@ -120,7 +120,7 @@ jobs:
           REPOSITORY_HOST_URL: ${{ vars.REPOSITORY_HOST_URL }}
           GITHUB_TOKEN: ${{ vars.REPOSITORY_HOST_URL == 'https://github.com' && secrets.WATCH_READ_TOKEN || github.token }}
           FINDINGS: ${{ inputs.findings }}
-        uses: evan-hines-js/rust-pipeline/.github/actions/watch@0000000000000000000000000000000000000000 # this pipeline's actions
+        uses: evan-hines-js/rust-pipeline/.github/actions/watch@03b9075ec6e28215198ee2d0bb22e0fbc6b7e832 # this pipeline's actions
         with:
           command: scan
       - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
@@ -156,7 +156,7 @@ jobs:
           AI_BASE_URL: ${{ vars.AI_BASE_URL }}
           AI_MODEL: ${{ vars.AI_MODEL }}
           AI_API_KEY: ${{ secrets.AI_API_KEY }}
-        uses: evan-hines-js/rust-pipeline/.github/actions/watch@0000000000000000000000000000000000000000 # this pipeline's actions
+        uses: evan-hines-js/rust-pipeline/.github/actions/watch@03b9075ec6e28215198ee2d0bb22e0fbc6b7e832 # this pipeline's actions
         with:
           command: patch
           target: ${{ matrix.ticket }}
@@ -192,7 +192,7 @@ jobs:
           name: attempt-${{ github.run_attempt }}-candidate-${{ matrix.ticket }}
           path: proposal
       - name: Apply the patch and run the project's tests
-        uses: evan-hines-js/rust-pipeline/.github/actions/watch@0000000000000000000000000000000000000000 # this pipeline's actions
+        uses: evan-hines-js/rust-pipeline/.github/actions/watch@03b9075ec6e28215198ee2d0bb22e0fbc6b7e832 # this pipeline's actions
         with:
           command: verify
           target: ${{ matrix.ticket }}
@@ -235,7 +235,7 @@ jobs:
           AI_MODEL: ${{ vars.AI_MODEL }}
           AI_API_KEY: ${{ secrets.AI_API_KEY }}
           RUN_URL: ${{ vars.BROKKR_ORIGIN }}/#/${{ vars.WATCH_ORG }}/run/${{ github.repository }}/${{ github.run_id }}/attempts/${{ github.run_attempt }}
-        uses: evan-hines-js/rust-pipeline/.github/actions/watch@0000000000000000000000000000000000000000 # this pipeline's actions
+        uses: evan-hines-js/rust-pipeline/.github/actions/watch@03b9075ec6e28215198ee2d0bb22e0fbc6b7e832 # this pipeline's actions
         with:
           command: review
           target: ${{ matrix.ticket }}
@@ -296,7 +296,7 @@ jobs:
           PUSH_TOKEN: ${{ secrets.WATCH_WRITE_TOKEN }}
           GITHUB_TOKEN: ${{ vars.REPOSITORY_HOST_URL == 'https://github.com' && secrets.WATCH_WRITE_TOKEN || github.token }}
           REPOSITORY_HOST_URL: ${{ vars.REPOSITORY_HOST_URL }}
-        uses: evan-hines-js/rust-pipeline/.github/actions/watch@0000000000000000000000000000000000000000 # this pipeline's actions
+        uses: evan-hines-js/rust-pipeline/.github/actions/watch@03b9075ec6e28215198ee2d0bb22e0fbc6b7e832 # this pipeline's actions
         with:
           command: publish
           target: ${{ matrix.ticket }}
@@ -318,7 +318,7 @@ jobs:
           PUSH_TOKEN: ${{ secrets.WATCH_WRITE_TOKEN }}
           REPOSITORY_HOST_URL: ${{ vars.REPOSITORY_HOST_URL }}
           WATCH_QUIET: ${{ vars.WATCH_QUIET }}
-        uses: evan-hines-js/rust-pipeline/.github/actions/watch@0000000000000000000000000000000000000000 # this pipeline's actions
+        uses: evan-hines-js/rust-pipeline/.github/actions/watch@03b9075ec6e28215198ee2d0bb22e0fbc6b7e832 # this pipeline's actions
         with:
           command: merge
   outcome:
@@ -348,7 +348,7 @@ jobs:
           BROKKR_ORIGIN: ${{ vars.BROKKR_ORIGIN }}
           WATCH_ORG: ${{ vars.WATCH_ORG }}
           CHECKED: ${{ inputs.checked }}
-        uses: evan-hines-js/rust-pipeline/.github/actions/watch@0000000000000000000000000000000000000000 # this pipeline's actions
+        uses: evan-hines-js/rust-pipeline/.github/actions/watch@03b9075ec6e28215198ee2d0bb22e0fbc6b7e832 # this pipeline's actions
         with:
           command: record
       - if: steps.record.outputs.report == 'true'

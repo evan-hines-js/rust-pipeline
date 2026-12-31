@@ -72,12 +72,12 @@ jobs:
     steps:
       - name: Read the failed jobs' logs
         id: read
-        uses: evan-hines-js/rust-pipeline/.github/actions/explain@0000000000000000000000000000000000000000 # this pipeline's actions
+        uses: evan-hines-js/rust-pipeline/.github/actions/explain@03b9075ec6e28215198ee2d0bb22e0fbc6b7e832 # this pipeline's actions
         with:
           do: read
       - name: Explain them with opencode on the AI provider
         if: steps.read.outputs.failed == 'true'
-        uses: evan-hines-js/rust-pipeline/.github/actions/explain@0000000000000000000000000000000000000000 # this pipeline's actions
+        uses: evan-hines-js/rust-pipeline/.github/actions/explain@03b9075ec6e28215198ee2d0bb22e0fbc6b7e832 # this pipeline's actions
         with:
           do: ask
         env:
@@ -87,7 +87,7 @@ jobs:
       - name: Post, update or resolve the pull request's explanation
         # Also the job's outputs, and the explanation as its step summary.
         id: post
-        uses: evan-hines-js/rust-pipeline/.github/actions/explain@0000000000000000000000000000000000000000 # this pipeline's actions
+        uses: evan-hines-js/rust-pipeline/.github/actions/explain@03b9075ec6e28215198ee2d0bb22e0fbc6b7e832 # this pipeline's actions
         with:
           do: post
         env:
