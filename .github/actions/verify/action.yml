@@ -6,9 +6,9 @@ description: >
   that built it, at a full ref or commit) under the organization's token
   issuer, and whose predicate says this repository's run of `workflow` on
   this ref asked for it, about this digest. The Brokkr's one verifier
-  (sigstore.py, published beside this file) runs stock cosign on the
-  signature, the certificate identity and the signed timestamp (provenance
-  is not logged), then reads the predicate cosign verified.
+  (../sigstore/sigstore.py) runs stock cosign on the signature, the
+  certificate identity and the signed timestamp (provenance is not logged),
+  then reads the predicate cosign verified.
 inputs:
   image:
     description: The artifact, by digest (REPOSITORY@sha256:HEX)
@@ -39,6 +39,6 @@ runs:
         ORIGIN: ${{ inputs.origin }}
         ORGANIZATION: ${{ inputs.organization }}
       run: |
-        python3 -B "${{ github.action_path }}/sigstore.py" verify --origin "$ORIGIN" \
+        python3 -B "${{ github.action_path }}/../sigstore/sigstore.py" verify --origin "$ORIGIN" \
           --organization "$ORGANIZATION" --signer "$SIGNER" --repository "$GITHUB_REPOSITORY" \
           --workflow "$WORKFLOW" --ref "$GITHUB_REF" "$IMAGE"

@@ -9,16 +9,9 @@ Reusable GitHub Actions workflows that build and look after your projects, for [
 | [`code-review.yml`](#ai-code-review) | Reviews each pull request with your AI provider |
 | [`explain-failure.yml`](#failure-explanations) | Comments on a pull request whose run failed, with the likely cause and a fix |
 
-## Publish it
+## Use it
 
-Publish the pipeline to the Git server Brokkr loads actions from. The repository has to be called `PIPELINES/rust`:
-
-```sh
-python3 -B rust_pipeline.py write /tmp/rust-pipeline
-git -C /tmp/rust-pipeline push --tags https://git.example.com/scm/pipelines/rust.git main
-```
-
-Publishing the same source always produces the same commit. `python3 -B rust_pipeline.py pin` prints the exact references your workflows use.
+Call a workflow from yours, pinned to a commit of this repository, as the examples below do. If your Brokkr loads actions from a mirror rather than github.com, mirror this repository there too. The commit stays the same.
 
 ## Build, test and ship
 
@@ -43,7 +36,7 @@ jobs:
       contents: read
       id-token: write
       attestations: write
-    uses: PIPELINES/rust/.github/workflows/rust.yml@<commit>
+    uses: evan-hines-js/rust-pipeline/.github/workflows/rust.yml@<commit>
     with:
       dockerfile: Dockerfile
       image: team/product
@@ -94,7 +87,7 @@ jobs:
       contents: read
       security-events: write
       pull-requests: write
-    uses: PIPELINES/rust/.github/workflows/update-watch.yml@<commit>
+    uses: evan-hines-js/rust-pipeline/.github/workflows/update-watch.yml@<commit>
     secrets:
       AI_API_KEY: ${{ secrets.AI_API_KEY }}
       WATCH_READ_TOKEN: ${{ secrets.WATCH_READ_TOKEN }}
@@ -203,7 +196,7 @@ permissions:
   contents: read
 jobs:
   review:
-    uses: PIPELINES/rust/.github/workflows/code-review.yml@<commit>
+    uses: evan-hines-js/rust-pipeline/.github/workflows/code-review.yml@<commit>
     secrets:
       AI_API_KEY: ${{ secrets.AI_API_KEY }}
 ```
@@ -223,7 +216,7 @@ Add it as the last job of a workflow, after every other job:
     permissions:
       actions: read
       contents: read
-    uses: PIPELINES/rust/.github/workflows/explain-failure.yml@<commit>
+    uses: evan-hines-js/rust-pipeline/.github/workflows/explain-failure.yml@<commit>
     secrets:
       AI_API_KEY: ${{ secrets.AI_API_KEY }}
 ```
@@ -232,7 +225,7 @@ It needs the same settings as the code review. The failed jobs' names, their fai
 
 ## Scripts
 
-The actions run the scripts in `scripts/`. Publishing copies each one next to the action that uses it.
+The workflows run the actions of a commit they name. After you commit a change to an action, run `python3 -B rust_pipeline.py pin`, commit that too, and push both together.
 
 | Script | What it does |
 | --- | --- |

@@ -1,4 +1,4 @@
-"""The one signer and verifier (scripts/sigstore.py), against a
+"""The one signer and verifier (.github/actions/sigstore/sigstore.py), against a
 stand-in cosign that checks a certificate's issuer and subject the way
 cosign does and a stand-in curl: every way a signature or its provenance
 can be someone else's is refused, and the one right one is taken. Also:
@@ -18,7 +18,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "scripts/sigstore.py"
+SCRIPT = ROOT / ".github/actions/sigstore/sigstore.py"
 spec = importlib.util.spec_from_file_location("sigstore_under_test", SCRIPT)
 sigstore = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sigstore)
@@ -59,7 +59,7 @@ echo '{}' > "$out"
 
 def statement(digest=DIGEST, repository="shop/catalog", path=".github/workflows/release.yml", ref="refs/heads/main",
               builder=f"{ORIGIN}/{SIGNER}@refs/tags/v1", kind=sigstore.PROVENANCE):
-    """An SLSA v1 statement as .github/scripts/predicate.py writes it."""
+    """An SLSA v1 statement as .github/actions/provenance/predicate.py writes it."""
     return {"_type": "https://in-toto.io/Statement/v1", "predicateType": kind,
             "subject": [{"name": "registry.test:5443/shop/catalog", "digest": {"sha256": digest}}],
             "predicate": {"buildDefinition": {"externalParameters": {"workflow": {
@@ -204,19 +204,19 @@ class Verifier(unittest.TestCase):
             self.assertEqual(self.calls(), [])
 
     def test_the_signer_pattern_takes_a_full_ref_or_commit_of_one_workflow_and_nothing_else(self):
-        pattern = re.compile(sigstore.identity_pattern("https://brokkr.example", "PIPELINES/rust/.github/workflows/rust.yml"))
-        for san in ("https://brokkr.example/PIPELINES/rust/.github/workflows/rust.yml@" + "a" * 40,
-                    "https://brokkr.example/PIPELINES/rust/.github/workflows/rust.yml@refs/tags/v1"):
+        pattern = re.compile(sigstore.identity_pattern("https://brokkr.example", "evan-hines-js/rust-pipeline/.github/workflows/rust.yml"))
+        for san in ("https://brokkr.example/evan-hines-js/rust-pipeline/.github/workflows/rust.yml@" + "a" * 40,
+                    "https://brokkr.example/evan-hines-js/rust-pipeline/.github/workflows/rust.yml@refs/tags/v1"):
             self.assertRegex(san, pattern)
-        for san in ("https://brokkr.example/PIPELINES/rust/.github/workflows/rust.yml",
-                    "https://brokkr.example/PIPELINES/rust/.github/workflows/rust.yml@main",
-                    "https://brokkr.example/PIPELINES/rust/.github/workflows/rust.yml.evil.yml@" + "a" * 40,
-                    "https://brokkr.example/PIPELINES/rustx/.github/workflows/rust.yml@" + "a" * 40,
-                    "https://brokkrXexample/PIPELINES/rust/.github/workflows/rust.yml@" + "a" * 40,
-                    "https://evil.example/https://brokkr.example/PIPELINES/rust/.github/workflows/rust.yml@refs/tags/v1",
+        for san in ("https://brokkr.example/evan-hines-js/rust-pipeline/.github/workflows/rust.yml",
+                    "https://brokkr.example/evan-hines-js/rust-pipeline/.github/workflows/rust.yml@main",
+                    "https://brokkr.example/evan-hines-js/rust-pipeline/.github/workflows/rust.yml.evil.yml@" + "a" * 40,
+                    "https://brokkr.example/evan-hines-js/rust-pipelinex/.github/workflows/rust.yml@" + "a" * 40,
+                    "https://brokkrXexample/evan-hines-js/rust-pipeline/.github/workflows/rust.yml@" + "a" * 40,
+                    "https://evil.example/https://brokkr.example/evan-hines-js/rust-pipeline/.github/workflows/rust.yml@refs/tags/v1",
                     "https://brokkr.example/pipelines/rust/.github/workflows/rust.yml@refs/tags/v1",
                     "https://brokkr.example/TEAM/product/.github/workflows/release.yml@refs/heads/main",
-                    "https://brokkr.example/PIPELINES/rust/.github/workflows/rust.yml@refs/heads/x@refs/tags/v1"):
+                    "https://brokkr.example/evan-hines-js/rust-pipeline/.github/workflows/rust.yml@refs/heads/x@refs/tags/v1"):
             self.assertNotRegex(san, pattern)
 
     def test_the_exact_identity_is_the_signer_at_one_full_ref(self):
@@ -336,7 +336,7 @@ class OneVerifier(unittest.TestCase):
         found = []
         for name in filter(None, (entry.decode() for entry in listed)):
             path = ROOT / name
-            if name == "scripts/sigstore.py" or name.startswith("tests/") or not path.is_file():
+            if name == ".github/actions/sigstore/sigstore.py" or name.startswith("tests/") or not path.is_file():
                 continue
             try:
                 text = path.read_text()

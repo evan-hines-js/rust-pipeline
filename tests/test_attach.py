@@ -1,4 +1,4 @@
-"""The one bundle attacher (scripts/attach.sh), against a stand-in
+"""The one bundle attacher (.github/actions/provenance/attach.sh), against a stand-in
 oras that writes down how it was called."""
 import os
 import subprocess
@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "scripts/attach.sh"
+SCRIPT = ROOT / ".github/actions/provenance/attach.sh"
 IMAGE = "registry.test:5000/shop/base@sha256:" + "a" * 64
 TYPE = "application/vnd.dev.sigstore.bundle.v0.3+json"
 

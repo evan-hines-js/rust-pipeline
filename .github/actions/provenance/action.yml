@@ -1,8 +1,7 @@
 name: Sign provenance
 description: >
   Sign SLSA v1 build provenance for what this job built, as GitHub's own
-  attest-build-provenance does: predicate.py (scripts/predicate.py,
-  copied in when the pipeline is published)
+  attest-build-provenance does: predicate.py
   writes the predicate from the job's ID token, and stock actions/attest
   signs it with the server's Fulcio and timestamp authority and stores the
   bundle with the repository's attestations. An image's bundle is also

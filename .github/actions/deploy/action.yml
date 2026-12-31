@@ -2,8 +2,7 @@ name: Deploy by record
 description: >
   Record an artifact, by digest, in the deployment repository: set one YAML
   line of one file to it, and replace the product's chart there with the
-  built commit's where one is named; commit, push (scripts/deploy.sh,
-  copied in when the pipeline is published).
+  built commit's where one is named; commit, push (deploy.sh).
   Whatever applies that repository (Argo CD) never chooses a version itself.
 inputs:
   image:

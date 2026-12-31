@@ -23,28 +23,23 @@ def jobs_of(workflow):
 
 
 class Pipeline(unittest.TestCase):
-    def test_the_published_workflow_pins_every_action_by_commit(self):
-        (_, actions_files, first), (_, files, _) = rust_pipeline.pipeline()
-        workflow = "\n".join(files[path].decode() for path in rust_pipeline.WORKFLOWS)
-        self.assertNotIn(rust_pipeline.UNPUBLISHED, workflow)
+    def test_the_workflows_run_this_repositorys_actions_as_they_stand(self):
+        """Every action is pinned by a commit; the repository's own by one
+        whose actions are those here."""
+        workflow = "\n".join((SOURCE / path).read_text() for path in rust_pipeline.WORKFLOWS)
+        tree = lambda commit: subprocess.run(["git", "-C", str(SOURCE), "rev-parse", f"{commit}:{rust_pipeline.ACTIONS}"],
+                                             capture_output=True, text=True).stdout.strip()
+        own = 0
         for used in USES.findall(workflow):
             name, _, ref = used.partition("@")
-            if name.startswith("PIPELINES/rust/"):
-                self.assertEqual(ref, first)
-                self.assertIn(name.split("/", 2)[2] + "/action.yml", actions_files)
+            if name.startswith(rust_pipeline.REPOSITORY + "/"):
+                own += 1
+                self.assertEqual(tree(ref), tree("HEAD"), f"{used}: run rust_pipeline.py pin")
+                self.assertTrue((SOURCE / name[len(rust_pipeline.REPOSITORY) + 1:] / "action.yml").is_file(), used)
             elif name not in ("actions/upload-artifact", "actions/download-artifact"):
                 self.assertRegex(ref, r"^[0-9a-f]{40}$", used)
-        # The one predicate builder, attacher, signer, verifier and deploy
-        # script, byte for byte.
-        for path, source in ((".github/actions/provenance/predicate.py", "scripts/predicate.py"),
-                             (".github/actions/provenance/attach.sh", "scripts/attach.sh"),
-                             (".github/actions/sign/sigstore.py", "scripts/sigstore.py"),
-                             (".github/actions/verify/sigstore.py", "scripts/sigstore.py"),
-                             (".github/actions/deploy/deploy.sh", "scripts/deploy.sh")):
-            self.assertEqual(files[path], (SOURCE / source).read_bytes())
-        # None kept in the pipeline's source.
-        for path in (SOURCE / ".github/actions").rglob("*"):
-            self.assertNotIn(path.name, ("predicate.py", "attach.sh", "sigstore.py", "deploy.sh"), path)
+        self.assertEqual(own, len(rust_pipeline.USED.findall(workflow)))
+        self.assertGreater(own, 15)
 
     def test_every_job_has_a_timeout_and_reads_no_more_than_the_repository(self):
         workflow = (SOURCE / rust_pipeline.WORKFLOW).read_text()
@@ -98,13 +93,13 @@ class Pipeline(unittest.TestCase):
         push = next(i for i, step in enumerate(steps) if "id: push" in step)
         self.assertIn('echo "digest=$digest" >> "$GITHUB_OUTPUT"', steps[push])
         signing = steps[push + 1] + "\n"
-        self.assertTrue(signing.startswith("uses: PIPELINES/rust/.github/actions/provenance@"), signing)
+        self.assertTrue(signing.startswith("uses: evan-hines-js/rust-pipeline/.github/actions/provenance@"), signing)
         self.assertIn("subject-name: ${{ vars.REGISTRY }}/${{ inputs.image }}\n", signing)
         self.assertIn("subject-digest: ${{ steps.push.outputs.digest }}\n", signing)
         # Then the image itself, with stock cosign through the Brokkr's
         # Fulcio, Rekor and timestamp authority.
         cosign = steps[push + 2]
-        self.assertTrue(cosign.startswith("uses: PIPELINES/rust/.github/actions/sign@"), cosign)
+        self.assertTrue(cosign.startswith("uses: evan-hines-js/rust-pipeline/.github/actions/sign@"), cosign)
         self.assertIn("image: ${{ steps.push.outputs.image }}\n", cosign)
         self.assertIn("origin: ${{ vars.BROKKR_ORIGIN }}", cosign)
         # Last, once pushed and signed, the artifact `image` names it by
@@ -118,8 +113,8 @@ class Pipeline(unittest.TestCase):
         self.assertIn("          name: image\n          path: ${{ runner.temp }}/image.json\n", upload + "\n")
         sign = (SOURCE / ".github/actions/sign/action.yml").read_text()
         self.assertIn("uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4", sign)
-        # The one signer (scripts/sigstore.py, test_sigstore.py).
-        self.assertIn('run: python3 -B "${{ github.action_path }}/sigstore.py" sign --origin "$ORIGIN" "$IMAGE"\n', sign)
+        # The one signer (.github/actions/sigstore/sigstore.py, test_sigstore.py).
+        self.assertIn('run: python3 -B "${{ github.action_path }}/../sigstore/sigstore.py" sign --origin "$ORIGIN" "$IMAGE"\n', sign)
         self.assertNotIn("cosign ", sign.partition("runs:")[2])
         self.assertNotRegex(workflow, r"\bsubjects[:=]", "no job names subjects for the server to sign")
         self.assertNotIn("dev.brokkr.run", workflow)
@@ -140,16 +135,16 @@ class Pipeline(unittest.TestCase):
         caller's workflow on this ref."""
         workflow = (SOURCE / rust_pipeline.WORKFLOW).read_text()
         verify = jobs_of(workflow)["deploy"].split("\n    steps:\n      - ")[1].split("\n      - ")[0] + "\n"
-        self.assertTrue(verify.startswith("uses: PIPELINES/rust/.github/actions/verify@"), verify)
-        self.assertIn(f"signer: {rust_pipeline.KEY}/{rust_pipeline.SLUG}/{rust_pipeline.WORKFLOW}\n", verify)
+        self.assertTrue(verify.startswith("uses: evan-hines-js/rust-pipeline/.github/actions/verify@"), verify)
+        self.assertIn(f"signer: {rust_pipeline.REPOSITORY}/{rust_pipeline.WORKFLOW}\n", verify)
         for line in ("image: ${{ needs.image.outputs.image }}", "workflow: ${{ inputs.workflow }}",
                      "origin: ${{ vars.BROKKR_ORIGIN }}", "organization: ${{ vars.BROKKR_ORG }}"):
             self.assertIn(f"          {line}\n", verify)
         action = (SOURCE / ".github/actions/verify/action.yml").read_text()
         self.assertIn("uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4", action)
-        # The one verifier (scripts/sigstore.py, test_sigstore.py):
+        # The one verifier (.github/actions/sigstore/sigstore.py, test_sigstore.py):
         # this repository's run, on this ref.
-        self.assertIn('python3 -B "${{ github.action_path }}/sigstore.py" verify --origin "$ORIGIN" \\\n'
+        self.assertIn('python3 -B "${{ github.action_path }}/../sigstore/sigstore.py" verify --origin "$ORIGIN" \\\n'
                       '          --organization "$ORGANIZATION" --signer "$SIGNER" --repository "$GITHUB_REPOSITORY" \\\n'
                       '          --workflow "$WORKFLOW" --ref "$GITHUB_REF" "$IMAGE"\n', action)
         self.assertNotIn("cosign ", action.partition("runs:")[2])
@@ -174,37 +169,34 @@ class Pipeline(unittest.TestCase):
                                capture_output=True, text=True).stdout.split()
         self.assertEqual(found, [str(pin.relative_to(SOURCE))])
 
-    def test_git_names_each_commit_as_the_content_does(self):
-        name, email, date = rust_pipeline.AUTHOR
-        env = {"GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email, "GIT_AUTHOR_DATE": date, "PATH": "/usr/bin:/bin",
-               "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email, "GIT_COMMITTER_DATE": date,
-               "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "HOME": "/nonexistent"}
-        for message, files, commit in rust_pipeline.pipeline():
-            with tempfile.TemporaryDirectory() as tmp:
-                git = ["git", "-C", tmp]
-                subprocess.run([*git, "init", "-q"], check=True, env=env)
-                for path, content in files.items():
-                    (Path(tmp) / path).parent.mkdir(parents=True, exist_ok=True)
-                    (Path(tmp) / path).write_bytes(content)
-                subprocess.run([*git, "add", "-A"], check=True, env=env)
-                tree = subprocess.run([*git, "write-tree"], capture_output=True, text=True, check=True, env=env).stdout
-                made = subprocess.run([*git, "commit-tree", tree.strip(), "-m", message], capture_output=True,
-                                      text=True, check=True, env=env).stdout.strip()
-                self.assertEqual(made, commit, message)
-
-    def test_a_version_is_written_as_the_commits_callers_pin(self):
+    def test_a_change_to_the_actions_is_pinned_by_the_commit_after_it(self):
+        """In a repository of its own: an action's commit, the workflows
+        moved to it, and what callers pin, the commit that moved them."""
         with tempfile.TemporaryDirectory() as tmp:
-            subprocess.run([sys.executable, "-B", str(SOURCE / "rust_pipeline.py"), "write", tmp], check=True,
-                           capture_output=True)
-            told = subprocess.run(["git", "-C", tmp, "for-each-ref", "--format=%(refname) %(objectname)"],
-                                  capture_output=True, text=True, check=True).stdout.splitlines()
-            (_, _, first), (_, files, last) = rust_pipeline.pipeline()
-            self.assertEqual(sorted(told), sorted([f"refs/heads/main {last}", f"refs/tags/rust-{first} {first}",
-                                                   f"refs/tags/rust-{last} {last}"]))
-            listed = subprocess.run(["git", "-C", tmp, "ls-tree", "-r", "--name-only", last], capture_output=True,
-                                    text=True, check=True).stdout.split()
-            self.assertEqual(sorted(listed), sorted(files))
-            self.assertTrue(rust_pipeline.reference().endswith(f"{rust_pipeline.WORKFLOW}@{last}"))
+            root = Path(tmp)
+            git = lambda *args: subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@noreply.invalid", "-c",
+                                                "commit.gpgsign=false", "-C", tmp, *args], check=True, capture_output=True, text=True).stdout.strip()
+            run = lambda command: subprocess.run([sys.executable, "-B", str(root / "rust_pipeline.py"), command], check=True,
+                                                 capture_output=True, text=True).stdout
+            (root / "rust_pipeline.py").write_bytes((SOURCE / "rust_pipeline.py").read_bytes())
+            for path in rust_pipeline.WORKFLOWS:
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text(f"uses: {rust_pipeline.REPOSITORY}/.github/actions/tools@{'0' * 40}\nuses: a/b@{'1' * 40}\n")
+            (root / ".github/actions/tools").mkdir(parents=True)
+            (root / ".github/actions/tools/action.yml").write_text("one")
+            git("init", "-q")
+            git("add", "-A")
+            git("commit", "-qm", "The actions")
+            actions = git("rev-parse", "HEAD")
+            run("pin")
+            for path in rust_pipeline.WORKFLOWS:
+                self.assertEqual((root / path).read_text(), f"uses: {rust_pipeline.REPOSITORY}/.github/actions/tools@{actions}\nuses: a/b@{'1' * 40}\n")
+            git("commit", "-qam", "The workflows")
+            pinned = git("rev-parse", "HEAD")
+            (root / "README.md").write_text("no part of a version")
+            git("add", "-A")
+            git("commit", "-qm", "Words")
+            self.assertEqual(run("reference").split(), [f"{rust_pipeline.REPOSITORY}/{path}@{pinned}" for path in rust_pipeline.WORKFLOWS])
 
 
 if __name__ == "__main__":

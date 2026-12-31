@@ -1,12 +1,12 @@
 """What a deploy writes to the deployment repository: the image's line and,
-where the caller names one, its chart, in one commit (scripts/deploy.sh)."""
+where the caller names one, its chart, in one commit (.github/actions/deploy/deploy.sh)."""
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 
-SCRIPT = Path(__file__).resolve().parent.parent / "scripts/deploy.sh"
+SCRIPT = Path(__file__).resolve().parent.parent / ".github/actions/deploy/deploy.sh"
 IMAGE = "registry.example.com/team/product@sha256:" + "a" * 64
 FILE = "production/app.yaml"
 CHART = "deploy/chart"

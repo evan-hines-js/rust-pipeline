@@ -34,11 +34,9 @@
 # daemon and nothing shared between jobs or runs. Every job reads the
 # repository and nothing more, but the image job, which may also sign (its
 # caller grants it `id-token: write` and `attestations: write`); secrets
-# reach the deploy job alone. The
-# pipeline is published through Brokkr's action source as PIPELINES/rust
-# (rust_pipeline.py), each version a commit named by its content, so a
-# caller pins it, and its actions, by commit. Its actions are referenced
-# below at the commit 0…0, which publication replaces with theirs.
+# reach the deploy job alone.
+# A caller pins this pipeline by commit, and so does this file the actions
+# it runs, which are this repository's (rust_pipeline.py pin).
 name: Rust pipeline
 on:
   workflow_call:
@@ -136,10 +134,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: PIPELINES/rust/.github/actions/tools@0000000000000000000000000000000000000000 # this pipeline's actions
+      - uses: evan-hines-js/rust-pipeline/.github/actions/tools@0000000000000000000000000000000000000000 # this pipeline's actions
         with:
           tools: zizmor
-      - uses: PIPELINES/rust/.github/actions/lint@0000000000000000000000000000000000000000 # this pipeline's actions
+      - uses: evan-hines-js/rust-pipeline/.github/actions/lint@0000000000000000000000000000000000000000 # this pipeline's actions
         with:
           paths: ${{ inputs.lint }}
 
@@ -158,7 +156,7 @@ jobs:
           # fetches from the repository presents it (no checkout keeps one).
           REPOSITORY_TOKEN: ${{ github.token }}
         run: bash -- "$PREPARE"
-      - uses: PIPELINES/rust/.github/actions/tools@0000000000000000000000000000000000000000 # this pipeline's actions
+      - uses: evan-hines-js/rust-pipeline/.github/actions/tools@0000000000000000000000000000000000000000 # this pipeline's actions
         with:
           tools: rustup cargo-deny
       - name: Advisories, licenses, bans and sources
@@ -238,7 +236,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: PIPELINES/rust/.github/actions/tools@0000000000000000000000000000000000000000 # this pipeline's actions
+      - uses: evan-hines-js/rust-pipeline/.github/actions/tools@0000000000000000000000000000000000000000 # this pipeline's actions
         with:
           tools: trivy
       - name: Dependencies, secrets and deployment configuration
@@ -282,7 +280,7 @@ jobs:
           # fetches from the repository presents it (no checkout keeps one).
           REPOSITORY_TOKEN: ${{ github.token }}
         run: bash -- "$PREPARE"
-      - uses: PIPELINES/rust/.github/actions/tools@0000000000000000000000000000000000000000 # this pipeline's actions
+      - uses: evan-hines-js/rust-pipeline/.github/actions/tools@0000000000000000000000000000000000000000 # this pipeline's actions
         with:
           tools: trivy
       - name: Build
@@ -330,12 +328,12 @@ jobs:
           echo "Pushed $REPOSITORY@$digest"
           echo "image=$REPOSITORY@$digest" >> "$GITHUB_OUTPUT"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
-      - uses: PIPELINES/rust/.github/actions/provenance@0000000000000000000000000000000000000000 # this pipeline's actions
+      - uses: evan-hines-js/rust-pipeline/.github/actions/provenance@0000000000000000000000000000000000000000 # this pipeline's actions
         if: github.event_name != 'pull_request'
         with:
           subject-name: ${{ vars.REGISTRY }}/${{ inputs.image }}
           subject-digest: ${{ steps.push.outputs.digest }}
-      - uses: PIPELINES/rust/.github/actions/sign@0000000000000000000000000000000000000000 # this pipeline's actions
+      - uses: evan-hines-js/rust-pipeline/.github/actions/sign@0000000000000000000000000000000000000000 # this pipeline's actions
         if: github.event_name != 'pull_request'
         with:
           image: ${{ steps.push.outputs.image }}
@@ -366,12 +364,12 @@ jobs:
     timeout-minutes: 20
     environment: ${{ inputs.environment }}
     steps:
-      - uses: PIPELINES/rust/.github/actions/verify@0000000000000000000000000000000000000000 # this pipeline's actions
+      - uses: evan-hines-js/rust-pipeline/.github/actions/verify@0000000000000000000000000000000000000000 # this pipeline's actions
         with:
           image: ${{ needs.image.outputs.image }}
-          # This pipeline, as published (rust_pipeline.py): the image job
+          # This pipeline, by its address: the image job
           # that signed is one of its jobs, at the commit its caller pins.
-          signer: PIPELINES/rust/.github/workflows/rust.yml
+          signer: evan-hines-js/rust-pipeline/.github/workflows/rust.yml
           workflow: ${{ inputs.workflow }}
           origin: ${{ vars.BROKKR_ORIGIN }}
           organization: ${{ vars.BROKKR_ORG }}
@@ -380,7 +378,7 @@ jobs:
         if: inputs.chart != ''
         with:
           persist-credentials: false
-      - uses: PIPELINES/rust/.github/actions/deploy@0000000000000000000000000000000000000000 # this pipeline's actions
+      - uses: evan-hines-js/rust-pipeline/.github/actions/deploy@0000000000000000000000000000000000000000 # this pipeline's actions
         with:
           image: ${{ needs.image.outputs.image }}
           environment: ${{ inputs.environment }}
@@ -389,7 +387,7 @@ jobs:
           token: ${{ secrets.DEPLOYMENT_TOKEN }}
           chart: ${{ inputs.chart }}
       # What Argo CD does where one watches the deployment repository.
-      - uses: PIPELINES/rust/.github/actions/tools@0000000000000000000000000000000000000000 # this pipeline's actions
+      - uses: evan-hines-js/rust-pipeline/.github/actions/tools@0000000000000000000000000000000000000000 # this pipeline's actions
         if: inputs.rollout != ''
         with:
           tools: kubectl

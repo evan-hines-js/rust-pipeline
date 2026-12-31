@@ -1,4 +1,4 @@
-"""The one SLSA predicate builder (scripts/predicate.py), against a
+"""The one SLSA predicate builder (.github/actions/provenance/predicate.py), against a
 fake runner token endpoint: the predicate @actions/attest builds, from the
 job's ID token, refused without one or for another server's issuer."""
 import base64
@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location("predicate", ROOT / "scripts/predicate.py")
+spec = importlib.util.spec_from_file_location("predicate", ROOT / ".github/actions/provenance/predicate.py")
 predicate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(predicate)
 

@@ -5,12 +5,15 @@ import importlib.util
 import io
 import json
 import re
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SOURCE))
+import rust_pipeline  # noqa: E402
 FIXTURES = SOURCE / "tests/fixtures/explain"
 NAME = ".github/actions/explain"
 ACTION = SOURCE / NAME
@@ -33,7 +36,7 @@ class Published(unittest.TestCase):
         for line in ("runs-on: ${{ vars.AGENT_POOL }}", "continue-on-error: true", "timeout-minutes: 10"):
             self.assertIn(line, body)
         uses = re.findall(r"uses: (\S+)", body)
-        self.assertEqual(set(uses), {f"PIPELINES/rust/{NAME}@{'0' * 40}"}, "the action, unpublished")
+        self.assertEqual(set(uses), {rust_pipeline.action("explain")}, "the action as it stands")
         self.assertTrue((ACTION / "action.yml").is_file())
         # Each step holds its own credential and no other.
         steps = body.split("\n      - name: ")[1:]
