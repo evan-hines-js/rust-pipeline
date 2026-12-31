@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1315,7 +1316,7 @@ RUN curl https://archive.test/tor-0.4.9.tar.gz
             "SSL_CERT_FILE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE")}
         given = {**trusted, "PATH": "/usr/bin", "https_proxy": "http://proxy"}
         with patch.dict(os.environ, {**given, "AI_API_KEY": "k", "GITHUB_TOKEN": "t"}, clear=True):
-            self.assertEqual(self.watch.build_env(), given)
+            self.assertEqual(self.watch.build_env(), {**given, "PYTHONDONTWRITEBYTECODE": "1"})
 
     def test_a_vendored_crate_moves_by_the_repositorys_own_script(self):
         """Its present and its new release downloaded by the image's cargo, the
@@ -1359,6 +1360,46 @@ RUN curl https://archive.test/tor-0.4.9.tar.gz
         left = subprocess.run(["git", "-C", str(self.repo), "ls-files", "-co"], capture_output=True, text=True).stdout.split()
         self.assertEqual(sorted(f for f in left if f.startswith(("kept", "tools", "src", "other"))),
                          ["kept/CACHEDIR.TAG", "kept/data", "other/CACHEDIR.TAG", "src/target/mod.rs"])
+
+    def test_what_the_tests_or_the_model_write_beside_the_update_is_undone(self):
+        """A build that rewrites a file the project tracks, one that leaves a new
+        one, and the model's own edits: only what an update may change stays,
+        with what was there before it, which the publisher still judges."""
+        self.rust()
+        self.project_more({"gen/schema.json": "old\n", "gen/gone.json": "old\n", "crates/ledger/src/lib.rs": "old\n"})
+        ticket = {"ecosystems": ["crates.io"], "repairs": []}
+        (self.repo / "stray.yaml").write_text("a script's\n")
+
+        def writes(*args, **kwargs):
+            for name, text in {"gen/schema.json": "new\n", "gen/new file.json": "new\n", "crates/ledger/src/lib.rs": "new\n",
+                               ".github/scripts/ci.rs": "new\n", "fuzz/target/CACHEDIR.TAG": "Signature: 8a477f597d28d172789f06886806bc55\n",
+                               "fuzz/target/debug/app": "built"}.items():
+                (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
+                (self.repo / name).write_text(text)
+            (self.repo / "gen/gone.json").unlink()
+            return {"exit": 0, "tests": 1, "failures": 0, "errors": 0, "skipped": 0, "failing": []}, "", []
+        real = subprocess.run
+        for by in ("the tests", "the model"):
+            with self.subTest(by=by), io.StringIO() as summary:
+                if by == "the tests":
+                    with patch.object(self.watch, "tested", side_effect=writes), patch.object(self.watch, "submodules"):
+                        self.assertEqual(self.watch.failure(ticket, self.repo), ("", None))
+                else:
+                    with patch.object(self.watch.CARGO, "agent_env", return_value=[]), \
+                            patch.object(subprocess, "run", side_effect=lambda argv, *a, **k: (
+                                writes() if argv[0] == "sh" else real(argv, *a, **k))):
+                        self.watch.asked(ticket, self.repo, summary, "repair it")
+                changed = real(["git", "-C", str(self.repo), "status", "--porcelain", "--untracked-files=all"],
+                               capture_output=True, text=True).stdout.splitlines()
+                self.assertEqual(sorted(changed), [" M crates/ledger/src/lib.rs", "?? fuzz/target/CACHEDIR.TAG",
+                                                   "?? fuzz/target/debug/app", "?? stray.yaml"])
+                shutil.rmtree(self.repo / "fuzz")
+                git(self.repo, "checkout", "--", "crates")
+
+    def test_a_projects_python_leaves_no_bytecode(self):
+        said = subprocess.run([sys.executable, "-c", "import sys; print(sys.dont_write_bytecode)"], text=True,
+                              env=self.watch.build_env(), check=True, capture_output=True).stdout
+        self.assertEqual(said, "True\n")
 
     def test_cargos_versions_are_in_semvers_order(self):
         cargo = self.watch.ecosystems.ECOSYSTEMS["crates.io"]

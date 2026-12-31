@@ -54,6 +54,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
+from contextlib import contextmanager
 from functools import cmp_to_key
 from pathlib import Path
 from urllib.parse import quote
@@ -145,9 +146,11 @@ CERTIFICATES = ("SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "GIT_SSL_CAIN
 
 
 def build_env():
-    """A build's environment: no model, repository or runner credential."""
-    return {key: value for key, value in os.environ.items() if
-            key in ("HOME", "PATH", "JAVA_HOME", *CERTIFICATES) or key.lower().endswith("_proxy")}
+    """A build's environment: no model, repository or runner credential. Its
+    Python writes no bytecode beside the project's scripts."""
+    return {"PYTHONDONTWRITEBYTECODE": "1", **{
+        key: value for key, value in os.environ.items() if
+        key in ("HOME", "PATH", "JAVA_HOME", *CERTIFICATES) or key.lower().endswith("_proxy")}}
 
 
 def osv(path, body=None):
@@ -582,12 +585,51 @@ def submodules(ticket, work):
         subprocess.run(["tar", "-x", "-C", place], input=archive, check=True)
 
 
+def scripted(path):
+    """Whether one of the caller's own scripts says it writes `path`."""
+    return any(script and script.writes(path) for script in (VENDORED.caller, CARGO.generated))
+
+
+def source(ticket, path):
+    """Whether an update of this ticket may change `path`: the manifests, lock
+    files and sources of its ecosystems. Never the workflows or the watch
+    itself, whatever an ecosystem's sources look like."""
+    return not path.startswith(".github/") and any(eco.editable.fullmatch(path) for eco in used(ticket))
+
+
+def beside(ticket, work):
+    """What of the checkout is changed that no update may change: not its
+    submodules, nor the folders its build tool marks as caches."""
+    skipped = [*ecosystems.submodules(work), *(str(folder.relative_to(work)) for folder in caches(work))]
+    status = git("-C", work, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", capture=True).stdout
+    paths = {row[3:] for row in status.split("\0") if row}
+    return {path for path in paths if not scripted(path) and not source(ticket, path)
+            and not any(path == folder or path.startswith(folder + "/") for folder in skipped)}
+
+
+@contextmanager
+def tidied(ticket, work):
+    """What the tests, or the model, write beside the update is undone: a build
+    may rewrite a file the project tracks. What was there before them stays, for
+    the check of the patch to refuse (candidate)."""
+    before = beside(ticket, work)
+    yield
+    for path in sorted(beside(ticket, work) - before):
+        if git("-C", work, "ls-tree", "HEAD", "--", path, capture=True).stdout:
+            git("-C", work, "checkout", "-q", "HEAD", "--", path)
+        elif path.endswith("/"):  # a repository of its own, which Git lists whole
+            shutil.rmtree(Path(work) / path)
+        else:
+            (Path(work) / path).unlink()
+
+
 def asked(ticket, work, summary, prompt):
     """The model's turn in the checkout; what it says of it goes in the summary."""
     pairs = [pair for eco in used(ticket) for pair in eco.agent_env()]
     summary.flush()
-    subprocess.run(["sh", HERE.parent / "agent/opencode.sh", HERE / "maintainer.json", *pairs, "--",
-                    prompt, "--pure", "--agent", "maintainer"], cwd=work, stdout=summary, check=True)
+    with tidied(ticket, work):
+        subprocess.run(["sh", HERE.parent / "agent/opencode.sh", HERE / "maintainer.json", *pairs, "--",
+                        prompt, "--pure", "--agent", "maintainer"], cwd=work, stdout=summary, check=True)
 
 
 def merged(ticket, work, plan, left, log, summary):
@@ -610,15 +652,19 @@ def merged(ticket, work, plan, left, log, summary):
         left = VENDORED.apply(work, plan, build_env(), log)
 
 
-def without_builds(work):
-    """The checkout rid of what building it left that its .gitignore does not
-    name: each untracked folder its build tool marks as a cache
+def caches(work):
+    """Each untracked folder a build tool marks as its cache
     (https://bford.info/cachedir), as Cargo does every target folder."""
-    for tag in list(Path(work).rglob("CACHEDIR.TAG")):
-        folder = tag.parent
-        if tag.is_file() and tag.read_bytes().startswith(b"Signature: 8a477f597d28d172789f06886806bc55") \
-                and not git("-C", work, "ls-files", "--", folder.relative_to(work), capture=True).stdout:
-            shutil.rmtree(folder)
+    return [tag.parent for tag in Path(work).rglob("CACHEDIR.TAG")
+            if tag.is_file() and tag.read_bytes().startswith(b"Signature: 8a477f597d28d172789f06886806bc55")
+            and not git("-C", work, "ls-files", "--", tag.parent.relative_to(work), capture=True).stdout]
+
+
+def without_builds(work):
+    """The checkout rid of the caches building it left, which its .gitignore
+    may not name."""
+    for folder in caches(work):
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def failure(ticket, work, before=None):
@@ -630,7 +676,8 @@ def failure(ticket, work, before=None):
     if CARGO.generated and CARGO.generate(work, build_env(), log):
         log, results = "\n".join(log), None
     else:
-        results, log, _ = tested(ticket, work)
+        with tidied(ticket, work):
+            results, log, _ = tested(ticket, work)
         if passed(results):
             return "", before
     before = before or untouched(ticket)
@@ -784,15 +831,13 @@ def candidate(ticket):
     modules = ecosystems.submodules(work)
     for path in paths:
         mode = git("-C", work, "ls-tree", commit, "--", path, capture=True).stdout
-        # Never the workflows or the watch itself, whatever an ecosystem's sources look like.
         if mode.startswith("160000 commit ") and path in modules:
             continue
         # What the caller's own scripts write is whatever they write, but no link.
-        if any(script and script.writes(path) for script in (VENDORED.caller, CARGO.generated)) and (not mode or mode.startswith(("100644 blob ", "100755 blob "))):
+        if scripted(path) and (not mode or mode.startswith(("100644 blob ", "100755 blob "))):
             continue
-        if (not mode.startswith("100644 blob ") or path.startswith(".github/")
-                or any(path.startswith(module + "/") for module in modules)
-                or not any(eco.editable.fullmatch(path) for eco in used(ticket))):
+        if (not mode.startswith("100644 blob ") or not source(ticket, path)
+                or any(path.startswith(module + "/") for module in modules)):
             raise ValueError(f"unexpected path or file mode in the proposed change: {path}")
     git("-C", work, "checkout", "-q", "--detach", base)
     before = read(ticket, work)
