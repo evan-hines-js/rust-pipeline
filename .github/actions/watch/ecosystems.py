@@ -570,6 +570,11 @@ class Cargo(Ecosystem):
     # writes the files it generates from the code.
     untested = ()
     generated = None
+    # The cargo-vet release the caller has write its exemptions, and where they are.
+    vet = None
+    EXEMPTIONS, AUDITS = "supply-chain/config.toml", "supply-chain/imports.lock"
+    EXEMPTION = re.compile(r'\[\[exemptions\.(?:"([\w-]+)"|([\w-]+))\]\]\nversion = "([^"\n]+)"\n'
+                           r'criteria = (?:"[^"\n]*"|\[[^\]\n]*\])\n(?:suggest = false\n)?\n*')
     # What the scan found too new for a lockfile to follow (recent).
     young = {}
     REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
@@ -785,6 +790,24 @@ class Cargo(Ecosystem):
             if code:
                 return code
         return self.check(self.generated.run, work, env, log)
+
+    def exempted(self, text):
+        """What cargo vet's configuration exempts, {(crate, version)}, and the
+        rest of it: the owners' policy, which no update changes."""
+        found = {(quoted or bare, version) for quoted, bare, version in self.EXEMPTION.findall(text)}
+        return found, self.EXEMPTION.sub("", text).rstrip()
+
+    def exempt(self, work, env, log):
+        """cargo vet's exemptions, written anew by cargo vet for what the
+        lockfile now holds, from the audits the repository has already: it
+        reaches no network. Installed in the job's own CARGO_HOME, where Cargo
+        finds its subcommands. Its exit code."""
+        online = self.online(env)
+        return next((code for code in (self.run(argv, work, online, log) for argv in (
+            ["cargo", "install", "-q", "--locked", f"cargo-vet@{self.vet}"],
+            ["cargo", "fetch", "--locked"],
+            ["cargo", "vet", "regenerate", "exemptions", "--locked", "--frozen",
+             "--cache-dir", online["CARGO_HOME"] + "/vet"])) if code), 0)
 
     def toolchain(self, at, work, env, log):
         """Where the workspace at `at` builds: on the release the nearest

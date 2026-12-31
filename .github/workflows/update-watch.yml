@@ -46,6 +46,10 @@ on:
         description: The repository's own scripts to pass beside its tests, a JSON list of paths, each run at its root and offline
         type: string
         default: "[]"
+      vet:
+        description: The release of cargo-vet, such as 0.10.5, that exempts each version an update brings in and no audit covers
+        type: string
+        default: ""
       maven-repository:
         description: Where Maven artifacts come from, the one address the sandbox needs for them
         type: string
@@ -84,6 +88,7 @@ env:
   WATCH_VENDORED: ${{ inputs.vendored }}
   WATCH_GENERATED: ${{ inputs.generated }}
   WATCH_CHECKS: ${{ inputs.checks }}
+  WATCH_VET: ${{ inputs.vet }}
   MAVEN_REPOSITORY: ${{ inputs.maven-repository }}
 
 jobs:

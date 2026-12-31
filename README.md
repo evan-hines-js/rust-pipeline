@@ -110,6 +110,7 @@ Its inputs, all optional:
 | `vendored` | The script that moves crates you carry with your own changes, and the folders it writes. See below |
 | `generated` | The script that writes files from your code, such as Kubernetes resource definitions, and what it writes: `'{"run": "scripts/generate", "writes": ["deploy/crds"]}'`. It is run after every change, without network access |
 | `checks` | Scripts of your own that must pass too, such as `'["scripts/check-driver"]'`. Each runs from the repository's root, without network access; crates of every lockfile are already downloaded |
+| `vet` | If you use [cargo-vet](https://mozilla.github.io/cargo-vet/), its version, such as `'0.10.5'`. Each update then exempts the new versions no audit covers, and the pull request names them. Your `cargo vet` check no longer stops an unaudited version in an update; it records it. Leave this out to audit or exempt them yourself |
 | `maven-repository` | Your mirror of Maven Central |
 | `kind` | `mirrors` for a repository that runs Brokkr's [mirror sync](https://github.com/evan-hines-js/brokkr/tree/main/examples/mirrors). It then patches each mirror whose entry in `mirrors.json` has `watch`, for advisories only |
 | `trees` | Pinned source trees your build reads beside the repository. `watch.py` describes the format |
@@ -178,7 +179,7 @@ Then create the environment `automation`, limited to the default branch, with th
 
 With `WATCH_MERGE` set to `true`, a pull request on GitHub is merged without you when all of this is true:
 
-- Only versions changed: manifests, lock files and the Rust toolchain. No code, `Dockerfile` or submodule.
+- Only versions changed: manifests, lock files, the Rust toolchain and, with `vet`, `cargo vet`'s exemptions. No code, `Dockerfile` or submodule.
 - No test failed in the sandbox, not even one that fails without the update too.
 - The AI review had no comment.
 - Every release it brings in has been out for three days, by its registry's own date. A fix that can't wait is therefore yours to merge, and so is any Maven update, as Maven's registry gives no date.

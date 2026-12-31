@@ -139,7 +139,7 @@ VENDORED = {"run": "move.sh", "writes": ["changes", "vendor"]}
 GENERATED = {"run": "generate", "writes": ["deploy/crds", "deploy/all.yaml"]}
 
 
-def load(kind="app", trees=(), untested=(), held=None, vendored=None, checks=(), generated=None):
+def load(kind="app", trees=(), untested=(), held=None, vendored=None, checks=(), generated=None, vet=""):
     """The watch as its workflow runs it for a caller of this kind."""
     for name in ("ecosystems", "manifest", "propose", "post"):
         sys.modules.pop(name, None)
@@ -147,7 +147,7 @@ def load(kind="app", trees=(), untested=(), held=None, vendored=None, checks=(),
     module = importlib.util.module_from_spec(spec)
     with patch.dict(os.environ, WATCH_KIND=kind, WATCH_TREES=json.dumps(trees), WATCH_UNTESTED=json.dumps(untested),
                     WATCH_HELD=json.dumps(held or {}), WATCH_VENDORED=json.dumps(vendored),
-                    WATCH_CHECKS=json.dumps(checks), WATCH_GENERATED=json.dumps(generated)):
+                    WATCH_CHECKS=json.dumps(checks), WATCH_GENERATED=json.dumps(generated), WATCH_VET=vet):
         spec.loader.exec_module(module)
     return module
 
@@ -169,7 +169,7 @@ class Called(unittest.TestCase):
                       {"vendored": {"run": "move.sh", "writes": [".github"]}}, {"kind": "mirrors", "vendored": VENDORED},
                       {"generated": {"run": "generate", "writes": []}}, {"kind": "mirrors", "generated": GENERATED},
                       {"kind": "mirrors", "checks": ["check"]}, {"checks": ["../check"]}, {"checks": ["/bin/true"]}, {"checks": ["check --fast"]},
-                      {"kind": "mirrors", "trees": [{"path": "../x"}]},
+                      {"kind": "mirrors", "trees": [{"path": "../x"}]}, {"kind": "mirrors", "vet": "0.10.5"}, {"vet": "latest"}, {"vet": "0.10.5 --git x"},
                       {"kind": "other"}):
             with self.subTest(wrong), self.assertRaises(ValueError):
                 load(**wrong)
@@ -177,7 +177,7 @@ class Called(unittest.TestCase):
     def test_what_the_caller_says_reaches_the_watch(self):
         workflow = WORKFLOW.read_text()
         for name, of in (("WATCH_KIND", "kind"), ("WATCH_TREES", "trees"), ("WATCH_UNTESTED", "untested"), ("WATCH_HELD", "held"),
-                         ("WATCH_VENDORED", "vendored"), ("WATCH_GENERATED", "generated"), ("WATCH_CHECKS", "checks"),
+                         ("WATCH_VENDORED", "vendored"), ("WATCH_GENERATED", "generated"), ("WATCH_CHECKS", "checks"), ("WATCH_VET", "vet"),
                          ("MAVEN_REPOSITORY", "maven-repository")):
             self.assertIn(f"\n  {name}: ${{{{ inputs.{of} }}}}\n", workflow)
             self.assertIn(f"\n      {of}:\n", workflow.split("\njobs:\n")[0])
@@ -1612,6 +1612,84 @@ RUN curl https://archive.test/tor-0.4.9.tar.gz
         prompts, paths = self.generating("echo new | tee deploy/crds/ledger.yaml > deploy/all.yaml\n", "new\n")
         self.assertEqual(prompts, [])
         self.assertTrue({"deploy/all.yaml", "deploy/crds/ledger.yaml"} <= set(paths), paths)
+
+    POLICY = '\n# cargo-vet config file\n\n[cargo-vet]\nversion = "0.10"\n\n[policy.arti]\naudit-as-crates-io = false\n'
+
+    @staticmethod
+    def exemptions(**crates):
+        return "".join(f'\n[[exemptions.{name}]]\nversion = "{version}"\ncriteria = "safe-to-deploy"\n' for name, version in crates.items())
+
+    def vetting(self, writes, code=0, vet="0.10.5"):
+        """An update of a checkout with cargo vet's files, which cargo vet makes
+        `writes`; the commands run, the paths changed, and what the pull request says."""
+        self.watch = load(vet=vet)
+        cargo, ran = self.watch.CARGO, []
+        self.project_more({cargo.EXEMPTIONS: self.POLICY + self.exemptions(serde="1.0.100", smallvec="1.6.0"), cargo.AUDITS: "old\n"})
+        ticket = self.test_a_rust_target_reads_its_lockfile_and_its_toolchain()
+
+        def moved(work, plan, env, log, refresh):
+            (work / "Cargo.lock").write_text(cargo_lock(serde="1.0.200", smallvec="1.6.1", rand="0.8.5"))
+            return []
+
+        def run(argv, at, env, log):
+            ran.append(argv)
+            if argv[1] == "vet":
+                (at / cargo.EXEMPTIONS).write_text(writes)
+                (at / cargo.AUDITS).write_text("new\n")
+                return code
+            return 0
+        with self.registries(), self.image(), patch.object(cargo, "apply", side_effect=moved), \
+                patch.object(cargo, "test", return_value={"exit": 0, "tests": 3, "failures": 0, "errors": 0, "skipped": 0, "failing": [], "reports": []}), \
+                patch.object(cargo, "run", side_effect=run):
+            self.watch.make_patch(ticket)
+            paths = self.watch.candidate(ticket)[1]
+        return ran, paths, (self.repo / "proposal/changes.md").read_text()
+
+    def test_cargo_vet_exempts_what_an_update_brings_in(self):
+        cargo = self.watch.CARGO
+        ran, paths, says = self.vetting(self.POLICY + self.exemptions(serde="1.0.200", smallvec="1.6.0"))
+        self.assertEqual(ran[0], ["cargo", "install", "-q", "--locked", "cargo-vet@0.10.5"])
+        # Through Cargo: cargo-vet reads where it is from it.
+        self.assertEqual(ran[-1][:6], ["cargo", "vet", "regenerate", "exemptions", "--locked", "--frozen"])
+        self.assertTrue({cargo.EXEMPTIONS, cargo.AUDITS} <= set(paths), paths)
+        self.assertIn("(`cargo vet`'s exemptions): `serde` 1.0.200\n", says)
+
+    def test_exemptions_stay_as_they_were_where_cargo_vet_fails(self):
+        cargo = self.watch.CARGO
+        _, paths, says = self.vetting("half", code=1)
+        self.assertFalse({cargo.EXEMPTIONS, cargo.AUDITS} & set(paths), paths)
+        self.assertIn("could not be written", says)
+
+    def test_cargo_vet_is_not_run_unasked(self):
+        ran, paths, says = self.vetting("half", vet="")
+        self.assertEqual((ran, "supply-chain/config.toml" in paths, "exempt" in says), ([], False, False))
+
+    def test_an_update_that_changes_what_is_exempted_and_no_policy_merges_by_itself(self):
+        self.watch = load(vet="0.10.5")
+        cargo, before = self.watch.CARGO, os.getcwd()
+        old, new = self.exemptions(serde="1.0.100", rand="0.7.3"), self.exemptions(serde="1.0.200")
+        self.project_more({cargo.EXEMPTIONS: self.POLICY + old})
+        os.chdir(self.repo)
+        try:
+            for text, alone in (
+                    (self.POLICY + new, True),
+                    (self.POLICY.replace("false", "true") + new, False),
+                    (self.POLICY + new + "\n[policy.serde]\naudit-as-crates-io = false\n", False),
+                    (self.POLICY + new + " [policy.serde]\naudit-as-crates-io = false\n", False),
+                    (self.POLICY + new + "audit-as-crates-io = false\n", False)):
+                with self.subTest(text=text[-80:]):
+                    (self.repo / cargo.EXEMPTIONS).write_text(self.POLICY + old)
+                    git(self.repo, "add", "-A")
+                    git(self.repo, "commit", "-q", "--allow-empty", "-m", "before")
+                    (self.repo / cargo.EXEMPTIONS).write_text(text)
+                    git(self.repo, "commit", "-qam", "Update")
+                    self.assertEqual(self.watch.version_alone(cargo.EXEMPTIONS), alone)
+            self.assertTrue(self.watch.version_alone(cargo.AUDITS))
+            self.assertFalse(self.watch.version_alone("supply-chain/audits.toml"))
+            cargo.vet = ""
+            self.assertFalse(self.watch.version_alone(cargo.EXEMPTIONS) or self.watch.version_alone(cargo.AUDITS))
+        finally:
+            os.chdir(before)
 
     def test_a_model_is_told_what_a_script_writes_and_that_it_failed(self):
         prompts, _ = self.generating("echo no function thread_rng; exit 1\n", "new\n")

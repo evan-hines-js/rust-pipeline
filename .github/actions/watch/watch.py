@@ -114,9 +114,12 @@ VENDORED.caller, CARGO.generated = (said and ecosystems.Script(what, said) for w
 CHECKS = json.loads(os.environ["WATCH_CHECKS"])
 if any(not re.fullmatch(r"(?:[\w-][\w.-]*/)*[\w-][\w.-]*", script) for script in CHECKS):
     raise ValueError("checks: each is a script's path in the repository")
-if KIND != "app" and (INPUTS or CARGO.untested or HELD or VENDORED.caller or CARGO.generated or CHECKS):
+CARGO.vet = os.environ["WATCH_VET"]
+if CARGO.vet and not re.fullmatch(r"\d+\.\d+\.\d+", CARGO.vet):
+    raise ValueError(f"vet: a release of cargo-vet, such as 0.10.5, not {CARGO.vet!r}")
+if KIND != "app" and (INPUTS or CARGO.untested or HELD or VENDORED.caller or CARGO.generated or CHECKS or CARGO.vet):
     raise ValueError("only an application builds against trees, leaves packages untested, holds a dependency, "
-                     "moves what it vendors, generates files or has checks of its own")
+                     "moves what it vendors, generates files, has checks of its own or exempts what cargo vet refuses")
 
 
 def syncing():
@@ -764,12 +767,30 @@ def make_patch(ticket):
                     CARGO.generate(work, build_env(), log)
     if ticket["release"]:
         MAVEN.bump(work, ticket["release"], build_env())
+    with (PROPOSAL / "changes.md").open("a") as summary:
+        summary.write(exempt(work))
     name, email = IDENTITY
     without_builds(work)
     git("-C", work, "add", "-A")
     git("-C", work, "-c", f"user.name={name}", "-c", f"user.email={email}", "commit", "-qm", ticket["title"])
     with (PROPOSAL / "fix.patch").open("wb") as out:
         subprocess.run(["git", "-C", work, "format-patch", "--no-signature", "-1", "--stdout"], stdout=out, check=True)
+
+
+def exempt(work):
+    """cargo vet's exemptions follow the update, where the caller has them
+    written; what the pull request says of it. Where that fails, the
+    repository's own cargo vet stops the update for a person."""
+    file = work / CARGO.EXEMPTIONS
+    if not CARGO.vet or not file.is_file():
+        return ""
+    before, _ = CARGO.exempted(file.read_text())
+    if CARGO.exempt(work, build_env(), []):
+        git("-C", work, "checkout", "-q", "HEAD", "--", file.parent.name)
+        return "**`cargo vet`'s exemptions could not be written** for this update: write them before you merge.\n\n"
+    new = sorted(CARGO.exempted(file.read_text())[0] - before)
+    return ("Allowed without an audit, as this repository's update workflow asks (`cargo vet`'s exemptions): "
+            + ", ".join(f"`{name}` {version}" for name, version in new) + "\n\n") if new else ""
 
 
 def exact(before, after, ticket, ecos):
@@ -852,8 +873,8 @@ def candidate(ticket):
         mode = git("-C", work, "ls-tree", commit, "--", path, capture=True).stdout
         if mode.startswith("160000 commit ") and path in modules:
             continue
-        # What the caller's own scripts write is whatever they write, but no link.
-        if scripted(path) and (not mode or mode.startswith(("100644 blob ", "100755 blob "))):
+        # What the caller's own scripts write is whatever they write, and so is what cargo vet does, but no link.
+        if (scripted(path) or CARGO.vet and path in (CARGO.EXEMPTIONS, CARGO.AUDITS)) and (not mode or mode.startswith(("100644 blob ", "100755 blob "))):
             continue
         if (not mode.startswith("100644 blob ") or not source(ticket, path)
                 or any(path.startswith(module + "/") for module in modules)):
@@ -1016,6 +1037,9 @@ def review(ticket):
              "than any you know of; and the lockfiles were written by the package manager's own resolver, which "
              "accepted every requirement. Review what tests may not show: code changed to fit a new release, and a "
              "release whose changed behaviour matters to how this project uses it.")
+    if CARGO.vet:
+        known += (" cargo vet wrote its own exemptions for the new versions, as this repository's owners ask: that a "
+                  "version is exempted, and so not audited, is no finding.")
     subprocess.run(["sh", HERE.parent / "review/review.sh", (PROPOSAL / "fix.patch").resolve(), answer.resolve(), known],
                    cwd=work, check=True)
     found = post.answer(answer.read_text())
@@ -1110,6 +1134,16 @@ VERSIONS = re.compile(r"(?:.*/)?(?:Cargo\.(?:toml|lock)|rust-toolchain\.toml|pac
                       r"|pyproject\.toml|requirements[\w.-]*\.txt)")
 
 
+def version_alone(path):
+    """Whether the proposal, the checkout's newest commit, changes no more here
+    than versions: a file of them, or what cargo vet exempts and not the
+    owners' policy beside it."""
+    if CARGO.vet and path == CARGO.EXEMPTIONS:
+        before, after = (CARGO.exempted(git("show", f"{at}:{path}", capture=True).stdout)[1] for at in ("HEAD~1", "HEAD"))
+        return before == after
+    return bool(VERSIONS.fullmatch(path)) or bool(CARGO.vet) and path == CARGO.AUDITS
+
+
 def releases_in(ticket):
     """Every (ecosystem, package, version) the checkout here installs."""
     return {(eco.osv, *each) for eco in used(ticket) for each in eco.locked(".")}
@@ -1135,7 +1169,7 @@ def persons(ticket, results, reviewed, paths, onto, young):
         return "tests fail in the sandbox, if without the update too"
     if reviewed.get("comments") != []:
         return "the reviewer raised something"
-    others = [path for path in paths if not VERSIONS.fullmatch(path)]
+    others = [path for path in paths if not version_alone(path)]
     if others:
         return "more than versions changed: " + ", ".join(f"`{path}`" for path in others[:5])
     if onto != ticket["sha"]:
