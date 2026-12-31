@@ -5,7 +5,7 @@
 # watch.py says what each does, and how a mirror's delivery differs from an
 # application's. Where the variable WATCH_POOL is not set, as on GitHub beside
 # Brokkr, nothing runs.
-# For a repository on GitHub, github.token grants nothing: its jobs read with
+# At GitHub and Gitea github.token grants nothing: jobs read there with
 # WATCH_READ_TOKEN and publish with WATCH_WRITE_TOKEN.
 #
 # Its contract, what anyone reads from a run, and kept stable: an
@@ -111,7 +111,7 @@ jobs:
       checks: ${{ steps.scan.outputs.checks }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: {persist-credentials: false, token: "${{ vars.REPOSITORY_HOST_URL == 'https://github.com' && secrets.WATCH_READ_TOKEN || github.token }}"}
+        with: {persist-credentials: false, token: "${{ !endsWith(vars.REPOSITORY_HOST_URL, '/scm') && secrets.WATCH_READ_TOKEN || github.token }}"}
       - name: Compare what each target uses with OSV and its newer releases
         id: scan
         env:
@@ -268,7 +268,7 @@ jobs:
       merge: ${{ steps.pr.outputs.merge }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: {persist-credentials: false, token: "${{ vars.REPOSITORY_HOST_URL == 'https://github.com' && secrets.WATCH_READ_TOKEN || github.token }}"}
+        with: {persist-credentials: false, token: "${{ !endsWith(vars.REPOSITORY_HOST_URL, '/scm') && secrets.WATCH_READ_TOKEN || github.token }}"}
       - uses: actions/download-artifact@v8
         with:
           name: attempt-${{ github.run_attempt }}-scanned
@@ -316,6 +316,7 @@ jobs:
           PULL: ${{ needs.publish.outputs.pull }}
           COMMIT: ${{ needs.publish.outputs.merge }}
           PUSH_TOKEN: ${{ secrets.WATCH_WRITE_TOKEN }}
+          REPOSITORY_HOST_URL: ${{ vars.REPOSITORY_HOST_URL }}
           WATCH_QUIET: ${{ vars.WATCH_QUIET }}
         uses: PIPELINES/rust/.github/actions/watch@0000000000000000000000000000000000000000 # this pipeline's actions
         with:
@@ -342,7 +343,7 @@ jobs:
           VERIFY_RESULT: ${{ needs.verify.result }}
           REVIEW_RESULT: ${{ needs.review.result }}
           PUBLISH_RESULT: ${{ needs.publish.result }}
-          BITBUCKET_PUBLIC: ${{ vars.BITBUCKET_PUBLIC }}
+          REPOSITORY_HOST_PUBLIC: ${{ vars.REPOSITORY_HOST_PUBLIC }}
           REPOSITORY_HOST_URL: ${{ vars.REPOSITORY_HOST_URL }}
           BROKKR_ORIGIN: ${{ vars.BROKKR_ORIGIN }}
           WATCH_ORG: ${{ vars.WATCH_ORG }}

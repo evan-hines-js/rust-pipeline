@@ -205,7 +205,7 @@ class RepositoryHost(unittest.TestCase):
     step that runs it passes it on."""
 
     # Each script that reaches the host, the workflow that runs it, and the step.
-    READERS = {"agent/propose.py": ("update-watch.yml", "command: publish"),
+    READERS = {"agent/propose.py": ("update-watch.yml", "command: publish", "command: merge", "command: record", "command: scan"),
                "review/post.py": ("code-review.yml", "do: post"),
                "explain/explain.py": ("explain-failure.yml", "do: post")}
 
@@ -219,22 +219,24 @@ class RepositoryHost(unittest.TestCase):
         self.assertGreater(read, 9)
 
     def test_every_step_that_reaches_the_host_is_given_it(self):
-        for script, (workflow, runs) in self.READERS.items():
+        for script, (workflow, *all_runs) in self.READERS.items():
             self.assertIn('"REPOSITORY_HOST_URL"]', (ACTIONS / script).read_text(), script)
             steps = (SOURCE / ".github/workflows" / workflow).read_text().split("\n      - ")
-            running = [step for step in steps if runs in step]
-            self.assertEqual(len(running), 1, workflow)
-            self.assertIn("REPOSITORY_HOST_URL: ${{ vars.REPOSITORY_HOST_URL }}", running[0], workflow)
+            for runs in all_runs:
+                running = [step for step in steps if runs in step]
+                self.assertEqual(len(running), 1, runs)
+                self.assertIn("REPOSITORY_HOST_URL: ${{ vars.REPOSITORY_HOST_URL }}", running[0], runs)
 
-    def test_a_job_on_github_presents_the_repositorys_own_tokens(self):
-        """Brokkr mints no token at GitHub: github.token grants nothing
-        there, and git and the API refuse it even for a public repository."""
+    def test_a_job_on_github_or_gitea_presents_the_repositorys_own_tokens(self):
+        """Brokkr mints no token there: github.token grants nothing, and
+        GitHub's git and API refuse it even for a public repository."""
         found = jobs()
         read = "${{ vars.REPOSITORY_HOST_URL == 'https://github.com' && secrets.WATCH_READ_TOKEN || github.token }}"
         write = read.replace("WATCH_READ_TOKEN", "WATCH_WRITE_TOKEN")
         for name in ("scan", "publish"):
             with self.subTest(job=name):
-                self.assertIn("with: {persist-credentials: false, token: \"%s\"}" % read, found[name])
+                self.assertIn("with: {persist-credentials: false, token: \"%s\"}" % read.replace(
+                    "vars.REPOSITORY_HOST_URL == 'https://github.com'", "!endsWith(vars.REPOSITORY_HOST_URL, '/scm')"), found[name])
         self.assertIn("GITHUB_TOKEN: " + read, found["scan"])
         self.assertIn("GITHUB_TOKEN: " + write, found["publish"])
         upload = next(step for step in found["scan"].split("\n      - ") if "/upload-sarif@" in step)
@@ -363,6 +365,45 @@ class RepositoryHost(unittest.TestCase):
         self.assertEqual(watch.counted({"tests": 71, "skipped": 1, "failing": []}), "70 tests passed")
         self.assertEqual(watch.counted({"tests": 1028, "skipped": 0, "failing": ["a"] * 53}),
                          "975 tests passed; 53 fail without the update too")
+
+    def test_a_repository_on_gitea_is_pushed_proposed_checked_and_merged_there(self):
+        spec = importlib.util.spec_from_file_location("propose_gitea", ACTIONS / "agent/propose.py")
+        propose = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(propose)
+        env = {"GITHUB_REPOSITORY": "octo/app", "REPOSITORY_HOST_URL": "http://gitea.lab:3000", "PUSH_TOKEN": "push"}
+        answers, asked = [], []
+
+        def gitea(req, **kwargs):
+            asked.append((req.get_method(), req.full_url, json.loads(req.data) if req.data else None))
+            self.assertEqual(req.get_header("Authorization"), "Bearer push")
+            code, body = answers.pop(0)
+            if code >= 400:
+                raise HTTPError(req.full_url, code, "refused", {}, io.BytesIO(body))
+            return io.BytesIO(body)
+        at, commit = "http://gitea.lab:3000/api/v1/repos/octo/app", "a" * 40
+        with patch.dict(os.environ, env), patch("urllib.request.urlopen", side_effect=gitea):
+            answers[:] = [(201, b'{"number":7}'),
+                          (409, b'{"message":"pull request already exists for these targets [id: 3, issue_id: 7]"}'), (409, b'{"message":"x"}')]
+            self.assertEqual(propose.open_pull("updates/app", "main", "Update", "why"), 7)
+            self.assertIsNone(propose.open_pull("updates/app", "main", "Update", "why"))
+            with self.assertRaises(HTTPError):
+                propose.open_pull("updates/app", "main", "Update", "why")
+            self.assertEqual(asked[0], ("POST", at + "/pulls", {"title": "Update", "body": "why", "head": "updates/app", "base": "main"}))
+            for said, state in ((b'{"state":"success","total_count":2}', "passed"), (b'{"state":"pending","total_count":1}', "running"),
+                                (b'{"state":"failure","total_count":1}', "failed"), (b'{"state":"","total_count":0}', "passed")):
+                answers[:], asked[:] = [(200, said)], []
+                self.assertEqual(propose.checked(commit), state)
+                self.assertEqual([url for _, url, _ in asked], [f"{at}/commits/{commit}/status"])
+            # A merge is answered with nothing; one refused is a person's.
+            answers[:], asked[:] = [(200, b""), (405, b"{}"), (409, b"{}"), (403, b"{}")], []
+            self.assertEqual([propose.merge(7, commit) for _ in range(3)], [True, False, False])
+            self.assertEqual(asked[0], ("POST", at + "/pulls/7/merge", {"Do": "squash", "head_commit_id": commit}))
+            with self.assertRaises(HTTPError):
+                propose.merge(7, commit)
+            self.assertEqual(propose.pull_page(7), "http://gitea.lab:3000/octo/app/pulls/7")
+            with patch.dict(os.environ, REPOSITORY_HOST_PUBLIC="https://git.test"):
+                self.assertEqual(propose.pull_page(7), "https://git.test/octo/app/pulls/7")
+            self.assertEqual(propose.git_header("push"), "Authorization: Basic eC1hY2Nlc3MtdG9rZW46cHVzaA==")
 
     def test_a_repository_on_github_is_pushed_and_proposed_there(self):
         """GitHub's git takes a token as a password alone, and its API opens
@@ -513,7 +554,7 @@ class Watch(unittest.TestCase):
         self.assertEqual({call.args for call in looked.call_args_list}, {("updates/payments",)})
         del self.env["GIT_CONFIG_COUNT"]
         subprocess.run(["rm", "-rf", str(self.repo / "scan")], check=True)
-        with patch.dict(os.environ, REPOSITORY_HOST_URL="https://github.com", WATCH_READ_TOKEN="github-read"):
+        with patch.dict(os.environ, self.env, REPOSITORY_HOST_URL="https://github.com", WATCH_READ_TOKEN="github-read"):
             self.assertEqual(self.watch.read_token(), "github-read")
         with self.registries(), self.assertRaisesRegex(RuntimeError, "no Bitbucket token"):
             self.watch.scan()
@@ -2309,7 +2350,7 @@ RUN curl https://archive.test/tor-0.4.9.tar.gz
                 self.assertEqual(sent, [])
                 self.assertIn(why, says)
         sent, says = self.merging(passed, refused=405)
-        self.assertIn("GitHub refused", says)
+        self.assertIn("host refused", says)
         with self.assertRaises(HTTPError):
             self.merging(HTTPError("u", 403, "forbidden", {}, None))
 
@@ -2362,7 +2403,7 @@ RUN curl https://archive.test/tor-0.4.9.tar.gz
             "source": {"reason": "", "observed": 5, "run_url": "r", "digest": None}}})
         env = dict(self.env, CHECKED=checked, STATUS="proposed", PULLS="{}", PULL="7", CHECKS='["tests"]', SCAN_RESULT="success",
                    PATCH_RESULT="success", VERIFY_RESULT="success", REVIEW_RESULT="success", PUBLISH_RESULT="success",
-                   BITBUCKET_PUBLIC="https://bitbucket.test", REPOSITORY_HOST_URL="http://bitbucket.lab:7990/scm",
+                   REPOSITORY_HOST_PUBLIC="https://bitbucket.test", REPOSITORY_HOST_URL="http://bitbucket.lab:7990/scm",
                    BROKKR_ORIGIN="https://brokkr.test",
                    WATCH_ORG="private", GITHUB_RUN_ID="9", GITHUB_RUN_NUMBER="2",
                    GITHUB_RUN_ATTEMPT="1")
@@ -2391,7 +2432,7 @@ RUN curl https://archive.test/tor-0.4.9.tar.gz
 
     def test_a_credential_found_is_an_outcome_of_its_own(self):
         env = dict(self.env, STATUS="credential", PULLS="{}", CHECKS="[]", SCAN_RESULT="success",
-                   BITBUCKET_PUBLIC="https://bitbucket.test", REPOSITORY_HOST_URL="http://bitbucket.lab:7990/scm",
+                   REPOSITORY_HOST_PUBLIC="https://bitbucket.test", REPOSITORY_HOST_URL="http://bitbucket.lab:7990/scm",
                    BROKKR_ORIGIN="https://brokkr.test",
                    WATCH_ORG="public", GITHUB_RUN_ID="9", GITHUB_RUN_NUMBER="2", GITHUB_RUN_ATTEMPT="1")
         with patch.dict(os.environ, env):
@@ -2406,7 +2447,7 @@ RUN curl https://archive.test/tor-0.4.9.tar.gz
         proposing it, or none; nothing when the scan gave no status."""
         env = dict(self.env, STATUS="proposed", PULLS="{}", PULL="7", CHECKS="[]", SCAN_RESULT="success",
                    PATCH_RESULT="success", VERIFY_RESULT="success", REVIEW_RESULT="success", PUBLISH_RESULT="success",
-                   BITBUCKET_PUBLIC="https://bitbucket.test", REPOSITORY_HOST_URL="http://bitbucket.lab:7990/scm",
+                   REPOSITORY_HOST_PUBLIC="https://bitbucket.test", REPOSITORY_HOST_URL="http://bitbucket.lab:7990/scm",
                    BROKKR_ORIGIN="https://brokkr.test",
                    WATCH_ORG="public", GITHUB_RUN_ID="9", GITHUB_RUN_NUMBER="2", GITHUB_RUN_ATTEMPT="1")
         report = self.root / "dependency-check.json"

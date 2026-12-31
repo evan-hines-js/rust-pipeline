@@ -433,10 +433,10 @@ def unsupported(repo):
 
 
 def own_token():
-    """What the scan reads this repository with: its own checkout token, or on
-    GitHub a read token. github.token is the job's token for Brokkr's API,
-    which Bitbucket refuses, and grants nothing on GitHub."""
-    return os.environ["WATCH_READ_TOKEN"] if propose.on_github() else post.checkout_token(os.environ)
+    """What the scan reads this repository with: on Bitbucket its own checkout
+    token, elsewhere a read token, for Brokkr gives a job none there.
+    github.token is the job's token for Brokkr's API alone."""
+    return os.environ["WATCH_READ_TOKEN"] if propose.api() else post.checkout_token(os.environ)
 
 
 def read_token():
@@ -1200,7 +1200,7 @@ APPEAR, CHECKS_END, LOOK = 10 * 60, 5 * 3600, 60
 
 def merge():
     """The pull request the publisher left to merge by itself, merged once
-    every check GitHub ran of its commit passed; else left for a person, and
+    every check of its commit passed; else left for a person, and
     why. Only that very commit is merged: a pull request changed since is
     whoever's who changed it."""
     number, commit = int(os.environ["PULL"]), os.environ["COMMIT"]
@@ -1215,7 +1215,7 @@ def merge():
                 return report(left + "it was closed or changed since.")
             state = propose.checked(commit)
         except (HTTPError, URLError) as failed:
-            # GitHub not answering is no answer; its refusing is.
+            # The host not answering is no answer; its refusing is.
             if isinstance(failed, HTTPError) and failed.code < 500:
                 raise
             state = "running"
@@ -1224,7 +1224,7 @@ def merge():
         if state == "passed" and waited >= APPEAR:
             if propose.merge(number, commit):
                 return report(f"Merged pull request #{number}: every check passed.")
-            return report(left + "GitHub refused to merge it.")
+            return report(left + "the repository host refused to merge it.")
         if waited >= CHECKS_END:
             return report(left + "its checks still run.")
         time.sleep(LOOK)
@@ -1248,7 +1248,7 @@ def publish(ticket):
         # The publisher accepts data from the sandbox, never executes it:
         # the patch is checked against the scan's snapshot before it is staged.
         candidate(ticket)
-        merges = propose.on_github() and os.environ.get("WATCH_MERGE") == "true"
+        merges = bool(propose.api()) and os.environ.get("WATCH_MERGE") == "true"
         before = releases_in(ticket) if merges else set()
         paths = (queue_patch if ticket["kind"] == "mirror" else apply_here)(ticket)
         # A mirror's proposal is a patch in its queue, not the code tested.
