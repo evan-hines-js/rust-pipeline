@@ -29,6 +29,8 @@ import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from functools import cache
 from pathlib import Path
 from urllib.error import HTTPError
@@ -70,6 +72,20 @@ def fetched(url):
         if missing.code == 404:
             return None
         raise
+
+
+# How long a release is out before an update takes it, unless it closes an
+# advisory: one published by a thief is mostly found out, and yanked, sooner.
+SETTLED = timedelta(days=3)
+
+
+def clock():
+    return datetime.now(timezone.utc)
+
+
+def moment(text):
+    """A registry's time, or None where it gives none."""
+    return datetime.fromisoformat(text.replace("Z", "+00:00")) if text else None
 
 
 @cache
@@ -161,11 +177,32 @@ class Ecosystem:
         """Whether the caller does not hold the package below this release."""
         return package not in self.held or self.compare(version, self.held[package]["below"]) < 0
 
+    def published(self, package, version):
+        """When this release came out, or None where the registry does not say."""
+        return None
+
+    def settled(self, package, version):
+        """Whether a release is out long enough to take, as far as its registry says."""
+        out = self.published(package, version)
+        return out is None or clock() - out >= SETTLED
+
+    def waits(self, package, installed):
+        """The newest release after `installed` that is not out long enough yet, or None."""
+        found = [v for v in self.releases(package) or [] if self.free(package, v) and self.compare(installed, v) < 0
+                 and not self.settled(package, v)]
+        return max(found, key=self.precedence, default=None)
+
+    def locked(self, repo):
+        """Every (package, version) this checkout installs, as far as its files
+        say; from elsewhere than the registry, with where from as its version."""
+        return set(self.dependencies(repo)[0])
+
     def newest(self, package, installed, compatible=False, free=True):
-        """The newest release after `installed`, or None: one that breaks
-        nothing (`compatible`), and that the caller does not hold back (`free`)."""
+        """The newest release after `installed`, or None: one that is out long
+        enough, breaks nothing (`compatible`), and that the caller does not
+        hold back (`free`)."""
         found = [v for v in self.releases(package) or []
-                 if (not free or self.free(package, v)) and (not compatible or self.compatible(installed, v))]
+                 if self.settled(package, v) and (not free or self.free(package, v)) and (not compatible or self.compatible(installed, v))]
         best = max(found, key=self.precedence, default=None)
         return best if best and self.compare(installed, best) < 0 else None
 
@@ -302,24 +339,44 @@ class Npm(Ecosystem):
                     unresolved.append(f"package.json — {name} ({spec}: no installed release in package-lock.json)")
         return found, sorted(unresolved)
 
+    REGISTRY = "https://registry.npmjs.org/"
+
     @cache
+    def listed(self, package):
+        """The registry's {version: when it came out} of the releases it still has."""
+        found = json.loads(fetched(self.REGISTRY + quote(package, safe="@")) or b"{}")
+        return {version: moment(found.get("time", {}).get(version)) for version in found.get("versions", {})}
+
     def releases(self, package):
-        listed = fetched("https://registry.npmjs.org/" + quote(package, safe="@"))
-        if listed is None:
-            return []
-        return [v for v in json.loads(listed).get("versions", {}) if re.fullmatch(r"\d+\.\d+\.\d+", v)]
+        return [v for v in self.listed(package) if re.fullmatch(r"\d+\.\d+\.\d+", v)]
+
+    def published(self, package, version):
+        return self.listed(package).get(version)
+
+    def locked(self, repo):
+        lock = Path(repo) / "package-lock.json"
+        if not lock.is_file():
+            return super().locked(repo)
+        found = set()
+        for path, entry in json.loads(lock.read_text()).get("packages", {}).items():
+            if "node_modules/" in path and not entry.get("link"):
+                origin = entry.get("resolved") or self.REGISTRY
+                found.add((entry.get("name") or path.rpartition("node_modules/")[2],
+                           entry["version"] if origin.startswith(self.REGISTRY) else origin))
+        return found
 
     def apply(self, work, plan, env, log, refresh=False):
         """Each package.json's version and the lockfile, by npm, which runs no
-        package's scripts for it. A version written exactly stays so."""
-        left = []
+        package's scripts for it. A version written exactly stays so. What it
+        pulls in is out long enough too, but for a fix that is not itself."""
+        left, before = [], f"--before={(clock() - SETTLED).isoformat(timespec='seconds')}"
         for item in plan:
             asked = json.loads((Path(work) / "package.json").read_text())
             now = next((asked[kind][item["package"]] for kind in ("dependencies", "devDependencies", "optionalDependencies")
                         if item["package"] in asked.get(kind, {})), "")
             exact = ["--save-exact"] if re.match(r"\d", now) else []
-            if self.run(["npm", "install", "--package-lock-only", "--ignore-scripts", *exact,
-                         f"{item['package']}@{item['version']}"], work, env, log):
+            if all(self.run(["npm", "install", "--package-lock-only", "--ignore-scripts", *age, *exact,
+                             f"{item['package']}@{item['version']}"], work, env, log) for age in ([before], [])):
                 left.append(item)
         return left
 
@@ -390,12 +447,17 @@ class PyPI(Ecosystem):
         return any(self.name(re.split(r"[\s<>=!~;\[]", line, 1)[0]) == package for line, _ in self.requirements(repo))
 
     @cache
+    def listed(self, package):
+        """The registry's {version: its files}."""
+        return json.loads(fetched(f"https://pypi.org/pypi/{quote(package)}/json") or b"{}").get("releases", {})
+
     def releases(self, package):
-        listed = fetched(f"https://pypi.org/pypi/{quote(package)}/json")
-        if listed is None:
-            return []
-        return [version for version, files in json.loads(listed).get("releases", {}).items()
+        return [version for version, files in self.listed(package).items()
                 if files and not all(f.get("yanked") for f in files) and not self.PRERELEASE.search(version)]
+
+    def published(self, package, version):
+        """When its last file came: a release may be given more."""
+        return max((moment(f["upload_time_iso_8601"]) for f in self.listed(package).get(version, [])), default=None)
 
     def test(self, work, env, log):
         """The project's tests in a fresh virtual environment: pytest when the
@@ -469,6 +531,12 @@ class Toolchain(Ecosystem):
         found = re.search(rb'^\[pkg\.rust\]\s*\nversion = "(\d+\.\d+\.\d+)', listed or b"", re.M)
         return [found[1].decode()] if found else []
 
+    @cache
+    def published(self, package, version):
+        listed = fetched(self.STABLE.replace("stable", version)) if re.fullmatch(r"[\d.]+", version) else None
+        day = re.search(rb'^date = "([\d-]+)"', listed or b"", re.M)
+        return moment(day[1].decode() + "T00:00:00Z") if day else None
+
     def apply(self, work, plan, env, log, refresh=False):
         for item in plan:
             for path in item["paths"]:
@@ -502,6 +570,8 @@ class Cargo(Ecosystem):
     # writes the files it generates from the code.
     untested = ()
     generated = None
+    # What the scan found too new for a lockfile to follow (recent).
+    young = {}
     REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
     INDEX = "https://index.crates.io/"
     # The sandbox image's rustup home (deploy/Dockerfile's guest-tools stage),
@@ -607,13 +677,64 @@ class Cargo(Ecosystem):
         return f"{prefix}/{name}"
 
     @cache
+    def listed(self, package):
+        """The index's {version: when it came out} of the releases not yanked."""
+        entries = [json.loads(line) for line in (fetched(self.INDEX + self.index(package)) or b"").splitlines() if line.strip()]
+        return {e["vers"]: moment(e.get("pubtime")) for e in entries if not e.get("yanked")}
+
     def releases(self, package):
         """Every release the index lists that is not yanked or a prerelease."""
-        listed = fetched(self.INDEX + self.index(package))
-        if listed is None:
-            return []
-        entries = [json.loads(line) for line in listed.decode().splitlines() if line.strip()]
-        return [e["vers"] for e in entries if not e.get("yanked") and "-" not in e["vers"].split("+")[0]]
+        return [v for v in self.listed(package) if "-" not in v.split("+")[0]]
+
+    def published(self, package, version):
+        return self.listed(package).get(version)
+
+    def locked(self, repo):
+        return {(p["name"], p["version"] if p["source"] == self.REGISTRY else p["source"])
+                for lock in own_files(repo, "Cargo.lock") for p in self.packages(Path(repo) / lock) if p["source"]}
+
+    def recent(self, repo):
+        """{package: {release: the newest compatible one out long enough, or
+        None}} of the releases not out long enough, of every package locked.
+        Only the scan asks the registry; the sandbox's cargo would take them."""
+        names = sorted({name for name, _ in super().locked(repo)})
+        with ThreadPoolExecutor(16) as pool:
+            listed = dict(zip(names, pool.map(self.releases, names)))
+        found = {}
+        for name, versions in listed.items():
+            settled = [v for v in versions if self.settled(name, v)]
+            for young in set(versions) - set(settled):
+                found.setdefault(name, {})[young] = max(
+                    (v for v in settled if self.compatible(v, young) and self.compare(v, young) < 0), key=self.precedence, default=None)
+        return found
+
+    def settle(self, work, lock, plan, before, env, log):
+        """Whatever this lockfile followed to a release not out long enough,
+        taken back: to the newest that is, but not below where it was, or the
+        plan has it. One that another still needs is tried again once that moved."""
+        floors = [(p["name"], p["version"]) for p in before if p["source"] == self.REGISTRY]
+        floors += [(item["package"], item["version"]) for item in plan]
+        made, failed = set(), set()
+        while True:
+            moves = []
+            for p in self.packages(work / lock):
+                name, version = p["name"], p["version"]
+                if p["source"] == self.REGISTRY and version in self.young.get(name, {}):
+                    was = [v for n, v in floors if n == name and self.compare(v, version) <= 0]
+                    near = [v for v in [self.young[name][version], *was] if v and self.compatible(v, version)]
+                    # None compatible: what needs it takes a wider range, or it is new here.
+                    to = max(near or was, key=self.precedence, default=version)
+                    if to != version:
+                        moves.append((name, version, to))
+            move = next((m for m in moves if m not in made | failed), None)
+            if not move:
+                return
+            name, version, to = move
+            if self.run(["cargo", "update", "--precise", to, "-p", f"{name}@{version}"], (work / lock).parent, env, log):
+                failed.add(move)
+            else:
+                made.add(move)
+                failed.clear()
 
     @staticmethod
     def precedence(version):
@@ -777,6 +898,7 @@ class Cargo(Ecosystem):
         for lock in own_files(work, "Cargo.lock") if plan else []:
             at = (work / lock).parent
             items = self.concerned(plan, lock, self.declared(work, lock), refresh)
+            before = self.packages(work / lock)
             if refresh:
                 self.run(["cargo", "update"], at, env, log)
                 refused = self.missing(work, lock, items, refresh)
@@ -786,6 +908,7 @@ class Cargo(Ecosystem):
                         still = [i for i in self.missing(work, lock, items, refresh) if not together or i in together]
                         if still:
                             self.raise_together(work, lock, still, env, log)
+                self.settle(work, lock, items, before, env, log)
             else:
                 for item in self.missing(work, lock, items, refresh):
                     self.run(["cargo", "update", "--precise", item["version"], "-p",
@@ -1047,6 +1170,9 @@ class Vendored(Ecosystem):
 
     def releases(self, package):
         return self.cargo.releases(package)
+
+    def published(self, package, version):
+        return self.cargo.published(package, version)
 
     def compare(self, left, right):
         return self.cargo.compare(left, right)

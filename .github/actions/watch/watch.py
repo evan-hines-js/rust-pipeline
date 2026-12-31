@@ -481,7 +481,7 @@ def scan():
             results.append({"ruleId": key, "level": level, "message": {"text": (
                 f"{name} ({', '.join(sorted(set(paths)))}): {package} {installed} — {summary}.")},
                 "locations": [{"physicalLocation": {"artifactLocation": {"uri": where}}}]})
-        plan, unfixed = [], False
+        plan, unfixed, waiting = [], False, False
         for (eco_name, package, installed), paths in sorted(deps.items()):
             eco = ecosystems.ECOSYSTEMS[eco_name]
             known = found.get((eco_name, package, installed), {})
@@ -501,6 +501,10 @@ def scan():
                 plan.append(item)
                 if not listed:
                     rows.append(f"- {package} · {step(item)} · {eco.newer}")
+            waits = eco.waits(package, installed) if latest else None
+            if waits and waits != version:
+                waiting = True
+                rows.append(f"- Waiting: {package} {waits} is out less than three days")
         held = kept_back(deps)
         rows.extend(f"- Held back: {row}" for row in held)
         notes = [note for eco in used for note in eco.notes]
@@ -518,10 +522,11 @@ def scan():
             statuses[name] = "needs_review" if unfixed or own["unfixable"] else "current"
             if statuses[name] == "current":
                 rows.append(f"**Everything is current**: no advisory affects {name}, and nothing it declares has "
-                            f"a newer release to take" + (", but for what is held back." if held else "."))
+                            f"a newer release to take" + (", but for what is held back or waiting." if held or waiting else "."))
             continue
         ticket = {"name": name, "kind": kind, "branch": target["branch"], "sha": sha, "plan": plan,
                   "repairs": repairs, "held": held, "notes": notes, "ecosystems": [eco.osv for eco in used],
+                  "young": CARGO.recent(repo) if kind == "app" and CARGO in used else {},
                   "release": MAVEN.release(repo) if kind == "app" and MAVEN in used else None,
                   "fingerprint": fingerprint(plan, repairs)}
         ticket["title"] = title(ticket)
@@ -700,6 +705,7 @@ def make_patch(ticket):
     work = checkout(ticket)
     PROPOSAL.mkdir()
     log, left = [], []
+    CARGO.young = ticket["young"]
     with (PROPOSAL / "changes.md").open("w") as summary:
         for eco in used(ticket):
             plan = [i for i in ticket["plan"] if i["ecosystem"] == eco.osv]
@@ -1097,11 +1103,25 @@ VERSIONS = re.compile(r"(?:.*/)?(?:Cargo\.(?:toml|lock)|rust-toolchain\.toml|pac
                       r"|pyproject\.toml|requirements[\w.-]*\.txt)")
 
 
-def persons(ticket, results, reviewed, paths, onto):
+def releases_in(ticket):
+    """Every (ecosystem, package, version) the checkout here installs."""
+    return {(eco.osv, *each) for eco in used(ticket) for each in eco.locked(".")}
+
+
+def fresh(releases):
+    """Which of these are not known to be out long enough, asked of their
+    registries here: what the sandbox says of them proves nothing."""
+    known = lambda eco, name, version: eco.published(name, version) and eco.settled(name, version)  # noqa: E731
+    return [f"{name} {version}" for osv_name, name, version in sorted(releases)
+            if not known(ecosystems.ECOSYSTEMS[osv_name], name, version)]
+
+
+def persons(ticket, results, reviewed, paths, onto, young):
     """Why a person merges this pull request, or None where it may merge by
     itself. Judged by the publisher from what it holds, never from what the
     sandbox or the model says of its own work. `onto` is the commit the
-    proposal is on."""
+    proposal is on, `young` what it brings in that is not known to be out long
+    enough."""
     if ticket["kind"] == "mirror":
         return "it adds a mirror's patch"
     if results["failing"]:
@@ -1113,6 +1133,9 @@ def persons(ticket, results, reviewed, paths, onto):
         return "more than versions changed: " + ", ".join(f"`{path}`" for path in others[:5])
     if onto != ticket["sha"]:
         return "the default branch moved while the update was tested"
+    if young:
+        return ("a release came out less than three days ago, or its registry does not say when: "
+                + ", ".join(f"`{release}`" for release in young[:5]))
     return None
 
 
@@ -1181,6 +1204,8 @@ def publish(ticket):
         # The publisher accepts data from the sandbox, never executes it:
         # the patch is checked against the scan's snapshot before it is staged.
         candidate(ticket)
+        merges = propose.on_github() and os.environ.get("WATCH_MERGE") == "true"
+        before = releases_in(ticket) if merges else set()
         paths = (queue_patch if ticket["kind"] == "mirror" else apply_here)(ticket)
         # A mirror's proposal is a patch in its queue, not the code tested.
         shown = None if ticket["kind"] == "mirror" else {
@@ -1189,8 +1214,9 @@ def publish(ticket):
         number = propose.submit(branch, ticket["title"], REVIEWED / "body.md", paths, replace=True, tested=shown)
         if number is None:
             raise SystemExit("The reviewed patch changes nothing here.")
-        if propose.on_github() and os.environ.get("WATCH_MERGE") == "true":
-            why = persons(ticket, results, post.answer((REVIEWED / "review.json").read_text()), paths, head(".", "HEAD~1"))
+        if merges:
+            why = persons(ticket, results, post.answer((REVIEWED / "review.json").read_text()), paths, head(".", "HEAD~1"),
+                          fresh(releases_in(ticket) - before))
             report(f"A person merges it: {why}." if why else "It merges by itself once every check passes.")
             output(merge="" if why else head("."))
     report(f"Pull request #{number}: {ticket['title']}.")

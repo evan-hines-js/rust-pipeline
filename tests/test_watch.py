@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
@@ -450,10 +451,14 @@ class Watch(unittest.TestCase):
                     patch.object(maven, "compare", side_effect=compare), \
                     patch.object(maven, "releases", side_effect=lambda p: [
                         v for v in RELEASES.get(p, []) if not maven.PRERELEASE.search(v)]), \
-                    patch.object(self.watch.ecosystems.ECOSYSTEMS["npm"], "releases", side_effect=RELEASES.get), \
-                    patch.object(self.watch.ecosystems.ECOSYSTEMS["PyPI"], "releases", side_effect=RELEASES.get), \
-                    patch.object(self.watch.ecosystems.ECOSYSTEMS["crates.io"], "releases", side_effect=RELEASES.get), \
-                    patch.object(self.watch.ecosystems.ECOSYSTEMS["Rust"], "releases", side_effect=RELEASES.get), \
+                    patch.object(self.watch.ecosystems.ECOSYSTEMS["npm"], "releases", side_effect=lambda p: RELEASES.get(p, [])), \
+                    patch.object(self.watch.ecosystems.ECOSYSTEMS["npm"], "published", return_value=None), \
+                    patch.object(self.watch.ecosystems.ECOSYSTEMS["PyPI"], "releases", side_effect=lambda p: RELEASES.get(p, [])), \
+                    patch.object(self.watch.ecosystems.ECOSYSTEMS["PyPI"], "published", return_value=None), \
+                    patch.object(self.watch.ecosystems.ECOSYSTEMS["crates.io"], "releases", side_effect=lambda p: RELEASES.get(p, [])), \
+                    patch.object(self.watch.ecosystems.ECOSYSTEMS["crates.io"], "published", return_value=None), \
+                    patch.object(self.watch.ecosystems.ECOSYSTEMS["Rust"], "releases", side_effect=lambda p: RELEASES.get(p, [])), \
+                    patch.object(self.watch.ecosystems.ECOSYSTEMS["Rust"], "published", return_value=None), \
                     patch.object(self.watch.propose, "pull_from", return_value=opened):
                 yield
         finally:
@@ -1044,9 +1049,11 @@ class Watch(unittest.TestCase):
         npm, ran = self.watch.ecosystems.ECOSYSTEMS["npm"], []
         self.project_more({"package.json": '{"dependencies": {"express": "^4.18.2"}, "devDependencies": {"jest": "29.0.0"}}'})
         plan = [{"package": "express", "version": "5.0.0"}, {"package": "jest", "version": "30.0.0"}]
-        with patch.object(npm, "run", side_effect=lambda argv, *_: ran.append(" ".join(argv)) or int("jest" in argv[-1])):
+        with self.dated(), patch.object(npm, "run", side_effect=lambda argv, *_: ran.append(" ".join(argv)) or int("jest" in argv[-1])):
             self.assertEqual(npm.apply(self.repo, plan, {}, []), plan[1:])
-        self.assertEqual(ran, ["npm install --package-lock-only --ignore-scripts express@5.0.0",
+        # What a package pulls in is three days out too; but for a fix that is not itself.
+        self.assertEqual(ran, ["npm install --package-lock-only --ignore-scripts --before=2026-01-07T12:00:00+00:00 express@5.0.0",
+                               "npm install --package-lock-only --ignore-scripts --before=2026-01-07T12:00:00+00:00 --save-exact jest@30.0.0",
                                "npm install --package-lock-only --ignore-scripts --save-exact jest@30.0.0"])
 
     def test_a_service_that_fails_is_asked_again(self):
@@ -1954,7 +1961,9 @@ RUN curl https://archive.test/tor-0.4.9.tar.gz
         ticket = {"kind": "app", "sha": "a" * 40}
         results, clean = {"failing": []}, {"summary": "Fine.", "comments": []}
         locks = ["Cargo.lock", "fuzz/Cargo.toml", "rust-toolchain.toml", "web/package-lock.json", "requirements-dev.txt"]
-        self.assertIsNone(self.watch.persons(ticket, results, clean, locks, "a" * 40))
+        self.assertIsNone(self.watch.persons(ticket, results, clean, locks, "a" * 40, []))
+        self.assertIn("less than three days ago, or its registry does not say when: `serde 1.0.2`",
+                      self.watch.persons(ticket, results, clean, locks, "a" * 40, ["serde 1.0.2"]))
         for given, why in (
                 (({**ticket, "kind": "mirror"}, results, clean, locks, "a" * 40), "a mirror's patch"),
                 ((ticket, {"failing": ["old::kill"]}, clean, locks, "a" * 40), "tests fail in the sandbox"),
@@ -1965,10 +1974,106 @@ RUN curl https://archive.test/tor-0.4.9.tar.gz
                 ((ticket, results, clean, ["runtime/openshell"], "a" * 40), "more than versions changed: `runtime/openshell`"),
                 ((ticket, results, clean, locks, "b" * 40), "the default branch moved")):
             with self.subTest(why=why):
-                self.assertIn(why, self.watch.persons(*given))
+                self.assertIn(why, self.watch.persons(*given, []))
+
+    @contextmanager
+    def dated(self, **documents):
+        """The registries' own answers, at noon on 10 January 2026."""
+        eco = self.watch.ecosystems
+        noon = datetime(2026, 1, 10, 12, 0, tzinfo=timezone.utc)
+        answers = {name: text if isinstance(text, bytes) else json.dumps(text).encode() for name, text in documents.items()}
+        for each in eco.ECOSYSTEMS.values():
+            for name in ("releases", "listed", "published"):
+                getattr(getattr(each, name, None), "cache_clear", lambda: None)()
+        with patch.object(eco, "fetched", side_effect=lambda url: next((a for n, a in answers.items() if n in url), None)), \
+                patch.object(eco, "clock", return_value=noon):
+            yield eco.ECOSYSTEMS
+
+    def test_a_release_is_taken_once_it_is_three_days_out(self):
+        crate = lambda version, day: json.dumps({"vers": version, "yanked": False, "pubtime": f"2026-01-{day}Z"})
+        with self.dated(serde="\n".join([crate("1.0.1", "01T00:00:00"), crate("1.0.2", "07T12:00:00"),
+                                         crate("1.0.3", "07T12:00:01")]).encode(),
+                        lodash={"versions": {"4.0.1": {}, "4.0.2": {}},
+                                "time": {"4.0.1": "2026-01-02T00:00:00.123Z", "4.0.2": "2026-01-09T00:00:00.123Z"}},
+                        flask={"releases": {v: [{"yanked": False, "upload_time_iso_8601": f"2026-01-0{d}T00:00:00.123456Z"}]
+                                            for v, d in (("3.0.1", 2), ("3.0.2", 9))}},
+                        dist=b'date = "2026-01-08"\n[pkg.rust]\nversion = "1.99.0 (abc 2026-01-05)"\n') as ecosystems:
+            for name, package, installed, newest, waits in (
+                    ("crates.io", "serde", "1.0.0", "1.0.2", "1.0.3"), ("npm", "lodash", "4.0.0", "4.0.1", "4.0.2"),
+                    ("PyPI", "flask", "3.0.0", "3.0.1", "3.0.2"), ("Rust", "rust", "1.98.0", None, "1.99.0"),
+                    ("crates.io", "serde", "1.0.3", None, None)):
+                with self.subTest(package=package, installed=installed):
+                    self.assertEqual(ecosystems[name].newest(package, installed), newest)
+                    self.assertEqual(ecosystems[name].waits(package, installed), waits)
+            # What closes an advisory does not wait.
+            fix = {"id": "RUSTSEC-2026-0001", "affected": [{"package": {"ecosystem": "crates.io", "name": "serde"},
+                                 "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "1.0.3"}]}]}]}
+            hit = lambda _, query: {"vulns": [fix] if query["version"] != "1.0.3" else []}
+            with patch.object(self.watch, "osv", side_effect=hit):
+                self.assertEqual(self.watch.wanted(ecosystems["crates.io"], "serde", "1.0.0", [fix], True), "1.0.3")
+
+    def test_the_scan_names_what_waits_and_what_a_lockfile_must_not_follow(self):
+        crate = lambda version, day: json.dumps({"vers": version, "yanked": False, "pubtime": f"2026-01-{day}T00:00:00Z"})
+        with self.dated(smallvec="\n".join([crate("1.6.0", "01"), crate("1.7.0", "02"), crate("1.8.0", "09"), crate("2.0.0", "10")]).encode(),
+                        serde=crate("1.0.100", "01").encode()) as ecosystems:
+            self.rust()
+            self.assertEqual(ecosystems["crates.io"].recent(self.repo), {"smallvec": {"1.8.0": "1.7.0", "2.0.0": None}})
+
+    def test_a_lockfile_goes_back_from_a_release_too_new(self):
+        """As far as it was, or as the plan says, and no further; one that
+        cannot yet, once what needs it did."""
+        cargo = self.watch.ecosystems.ECOSYSTEMS["crates.io"]
+        self.rust()
+        plan = [{"package": "rand", "installed": "0.7.3", "version": "0.8.5", "paths": ["Cargo.lock"], "advisories": []}]
+        now, ran = {"extra": locked("wide", "0.10.1") + locked("wide", "0.9.0")}, []
+
+        def run(argv, at, env, log):
+            if argv[-1] == "wide@0.11.0":
+                # What needs it takes 0.10 and 0.11 alike, which no compatible range says.
+                self.assertEqual(argv[3], "0.10.1")
+                now["extra"] = locked("wide", "0.10.1") + locked("wide", "0.9.0")
+            elif "--precise" not in argv:
+                now["extra"] = locked("wide", "0.11.0") + locked("wide", "0.9.0")
+                now.update(serde="1.0.200", smallvec="1.8.0", rand="0.8.6")
+            else:
+                name, version = argv[-1].split("@")
+                ran.append((name, version, argv[3]))
+                self.assertEqual(now[name], version)
+                # The new smallvec needs serde 1.0.200.
+                if name == "serde" and now["smallvec"] == "1.8.0":
+                    return 101
+                now[name] = argv[3]
+            (at / "Cargo.lock").write_text(cargo_lock(**now))
+            return 0
+        (self.repo / "Cargo.lock").write_text(cargo_lock(**now))
+        young = {"wide": {"0.11.0": None}, "smallvec": {"1.8.0": "1.5.0"}, "serde": {"1.0.200": "1.0.150"}, "rand": {"0.8.6": "0.8.4", "0.8.5": "0.8.4"}}
+        with self.image(), patch.dict(os.environ, self.env), patch.object(cargo, "run", side_effect=run), \
+                patch.object(cargo, "young", young):
+            self.assertEqual(cargo.apply(self.repo, plan, {}, [], refresh=True), [])
+        self.assertEqual(now.pop("extra"), locked("wide", "0.10.1") + locked("wide", "0.9.0"))
+        self.assertEqual(now, {"serde": "1.0.150", "smallvec": "1.6.0", "rand": "0.8.5"})
+        self.assertEqual(len(ran), len(set(ran)) + 1, "serde alone is tried again")
+
+    def test_what_an_update_brings_in_is_dated_before_it_merges_by_itself(self):
+        eco = self.watch.ecosystems
+        crate = lambda version, day: json.dumps({"vers": version, "yanked": False, "pubtime": f"2026-01-{day}T00:00:00Z"})
+        with self.dated(serde="\n".join([crate("1.0.1", "01"), crate("1.0.2", "09")]).encode()):
+            self.assertEqual(self.watch.fresh({("crates.io", "serde", "1.0.1")}), [])
+            self.assertEqual(self.watch.fresh({("crates.io", "serde", "1.0.1"), ("crates.io", "serde", "1.0.2"),
+                                               ("crates.io", "playlet", "git+https://example.test/playlet#def")}),
+                             ["playlet git+https://example.test/playlet#def", "serde 1.0.2"])
+        (self.repo / "Cargo.lock").write_text(cargo_lock())
+        self.assertEqual(eco.ECOSYSTEMS["crates.io"].locked(self.repo), {
+            ("serde", "1.0.100"), ("smallvec", "1.6.0"), ("rand", "0.7.3"), ("playlet", "git+https://example.test/playlet?rev=abc#abc")})
+        (self.repo / "package-lock.json").write_text(json.dumps({"packages": {
+            "": {"version": "1.0.0"}, "node_modules/a": {"version": "1.0.0", "resolved": "https://registry.npmjs.org/a/-/a-1.0.0.tgz"},
+            "node_modules/a/node_modules/@s/b": {"version": "2.0.0"}, "node_modules/w": {"link": True, "resolved": "w"},
+            "node_modules/g": {"version": "3.0.0", "resolved": "git+ssh://git@example.test/g.git#abc"},
+            "node_modules/alias": {"name": "real", "version": "4.0.0"}}}))
+        self.assertEqual(eco.ECOSYSTEMS["npm"].locked(self.repo), {
+            ("a", "1.0.0"), ("@s/b", "2.0.0"), ("g", "git+ssh://git@example.test/g.git#abc"), ("real", "4.0.0")})
 
     def test_nothing_is_published_or_merged_in_the_quiet_hours_of_a_workday(self):
-        from datetime import datetime, timezone
         at = lambda *when: datetime(*when, tzinfo=timezone.utc)
         with patch.dict(os.environ, WATCH_QUIET="09:30-16:00 Europe/Oslo"):
             # An hour ahead of UTC in winter, two in summer; the last but one is a Saturday.
@@ -1999,13 +2104,18 @@ RUN curl https://archive.test/tor-0.4.9.tar.gz
         os.chdir(self.repo)
         try:
             # Two commits: the default branch moved, and the update is on what it is now.
-            for says, paths, commits, merges in (("true", ["Cargo.lock"], 1, True), ("true", ["Cargo.lock", "a.rs"], 1, False),
-                                                 ("true", ["Cargo.lock"], 2, False), ("", ["Cargo.lock"], 1, False)):
+            for says, paths, commits, brought, merges in (
+                    ("true", ["Cargo.lock"], 1, "1.0.1", True), ("true", ["Cargo.lock", "a.rs"], 1, "1.0.1", False),
+                    ("true", ["Cargo.lock"], 2, "1.0.1", False), ("", ["Cargo.lock"], 1, "1.0.1", False),
+                    ("true", ["Cargo.lock"], 1, "1.0.2", False)):
                 (self.root / "outputs").write_text("")
                 git(self.repo, "reset", "-q", "--soft", base)
-                with self.subTest(says=says, paths=paths, commits=commits), \
+                with self.subTest(says=says, paths=paths, commits=commits, brought=brought), \
                         patch.dict(os.environ, env, WATCH_MERGE=says, GITHUB_OUTPUT=str(self.root / "outputs")), \
                         patch.object(self.watch.propose, "pull_from", return_value=None), patch.object(self.watch, "candidate"), \
+                        patch.object(self.watch, "releases_in", side_effect=[{("crates.io", "serde", "1.0.0")},
+                                                                             {("crates.io", "serde", brought)}]), \
+                        patch.object(self.watch, "fresh", side_effect=lambda new: [v for _, _, v in new if v == "1.0.2"]), \
                         patch.object(self.watch, "apply_here", return_value=paths), patch.object(self.watch.propose, "submit", side_effect=submit):
                     self.watch.publish(ticket)
                     self.assertEqual(f"merge={self.watch.head('.')}\n" in (self.root / "outputs").read_text(), merges)

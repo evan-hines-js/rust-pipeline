@@ -70,7 +70,7 @@ If your Helm chart lives in the same repository as your code, set `chart` to its
 
 Once a day, the update watch compares your dependencies with [OSV](https://osv.dev)'s advisories and with newer releases, and opens one pull request that brings everything up to date:
 
-- **What you depend on** moves to its newest release, major versions included.
+- **What you depend on** moves to its newest release, major versions included, once it has been out for three days. A bad release is mostly found out by then. A fix for a known vulnerability doesn't wait.
 - **What that pulls in** follows, as far as your dependencies allow.
 - **Your Rust toolchain and Git submodules** move to their newest release too.
 - **Your Dockerfiles** get the newest base images, and the newest releases of the tools they download. See [below](#dockerfiles).
@@ -181,6 +181,7 @@ With `WATCH_MERGE` set to `true`, a pull request on GitHub is merged without you
 - Only versions changed: manifests, lock files and the Rust toolchain. No code, `Dockerfile` or submodule.
 - No test failed in the sandbox, not even one that fails without the update too.
 - The AI review had no comment.
+- Every release it brings in has been out for three days, by its registry's own date. A fix that can't wait is therefore yours to merge, and so is any Maven update, as Maven's registry gives no date.
 - Your default branch didn't move while the update was tested.
 - Every check GitHub ran on the pull request passed.
 
