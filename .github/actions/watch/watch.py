@@ -9,7 +9,9 @@ Playlet sandbox (by the ecosystem's own tool where the change is mechanical, a
 requirement, a lockfile or a pinned toolchain; by the AI provider only where the
 project's tests then fail, or its tool cannot make the change), is built
 and tested with the project's own tests in a fresh one, reviewed, and
-proposed for a person to merge. The ecosystem decides only what is read, what
+proposed for a person to merge, or on GitHub, where the caller says so, merged
+once its checks pass, where only versions changed and nothing was raised
+(persons, merge). The ecosystem decides only what is read, what
 a patch may touch and which tests run; every step is the same for all.
 
 A target is the calling repository, an application (kind "app"), or
@@ -42,7 +44,7 @@ runs where they ran: the review starts a fresh sandbox, taking only the
 tests' results as data, and it and the
 publisher run only when the tests' job succeeded.
 
-Usage: watch.py scan | record
+Usage: watch.py scan | merge | record
        watch.py patch|verify|review|publish TARGET
 """
 import hashlib
@@ -53,12 +55,16 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections import Counter
 from contextlib import contextmanager
+from datetime import datetime
 from functools import cmp_to_key
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request
+from zoneinfo import ZoneInfo
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "agent"), str(HERE.parent / "review")]
@@ -1086,9 +1092,86 @@ def apply_here(ticket):
     return paths
 
 
+# What a version alone is written in: no code, image or submodule.
+VERSIONS = re.compile(r"(?:.*/)?(?:Cargo\.(?:toml|lock)|rust-toolchain\.toml|package(?:-lock)?\.json|pom\.xml"
+                      r"|pyproject\.toml|requirements[\w.-]*\.txt)")
+
+
+def persons(ticket, results, reviewed, paths, onto):
+    """Why a person merges this pull request, or None where it may merge by
+    itself. Judged by the publisher from what it holds, never from what the
+    sandbox or the model says of its own work. `onto` is the commit the
+    proposal is on."""
+    if ticket["kind"] == "mirror":
+        return "it adds a mirror's patch"
+    if results["failing"]:
+        return "tests fail in the sandbox, if without the update too"
+    if reviewed.get("comments") != []:
+        return "the reviewer raised something"
+    others = [path for path in paths if not VERSIONS.fullmatch(path)]
+    if others:
+        return "more than versions changed: " + ", ".join(f"`{path}`" for path in others[:5])
+    if onto != ticket["sha"]:
+        return "the default branch moved while the update was tested"
+    return None
+
+
+def quiet(now=None):
+    """Whether this is a workday's hour in which nothing is pushed or merged:
+    WATCH_QUIET, such as "09:00-17:00 Europe/Oslo"."""
+    said = os.environ.get("WATCH_QUIET", "")
+    if not said:
+        return False
+    hours = re.fullmatch(r"(\d\d:\d\d)-(\d\d:\d\d) (\S+)", said)
+    if not hours:
+        raise ValueError(f'WATCH_QUIET takes hours and their time zone, "09:00-17:00 Europe/Oslo", not {said!r}')
+    zone = ZoneInfo(hours[3])
+    now = now.astimezone(zone) if now else datetime.now(zone)
+    return now.weekday() < 5 and hours[1] <= f"{now:%H:%M}" < hours[2]
+
+
+# How long a commit's checks have to appear, how long they may take, and how often they are looked at, in seconds.
+APPEAR, CHECKS_END, LOOK = 10 * 60, 5 * 3600, 60
+
+
+def merge():
+    """The pull request the publisher left to merge by itself, merged once
+    every check GitHub ran of its commit passed; else left for a person, and
+    why. Only that very commit is merged: a pull request changed since is
+    whoever's who changed it."""
+    number, commit = int(os.environ["PULL"]), os.environ["COMMIT"]
+    left = f"Pull request #{number} is left for a person to merge: "
+    begun = time.monotonic()
+    while True:
+        if quiet():
+            return report(left + "these are the quiet hours.")
+        waited = time.monotonic() - begun
+        try:
+            if not propose.stands(number, commit):
+                return report(left + "it was closed or changed since.")
+            state = propose.checked(commit)
+        except (HTTPError, URLError) as failed:
+            # GitHub not answering is no answer; its refusing is.
+            if isinstance(failed, HTTPError) and failed.code < 500:
+                raise
+            state = "running"
+        if state == "failed":
+            return report(left + "a check did not pass.")
+        if state == "passed" and waited >= APPEAR:
+            if propose.merge(number, commit):
+                return report(f"Merged pull request #{number}: every check passed.")
+            return report(left + "GitHub refused to merge it.")
+        if waited >= CHECKS_END:
+            return report(left + "its checks still run.")
+        time.sleep(LOOK)
+
+
 def publish(ticket):
     """Every delivery, a mirror's or an application's, is a pull request whose
     patch passed its tests: without a passing test run, none is opened."""
+    if quiet():
+        raise SystemExit(f"{ticket['name']}: nothing is pushed in the quiet hours ({os.environ['WATCH_QUIET']}). "
+                         "The next run outside them proposes the update.")
     results = proven(ticket)
     branch = "updates/" + ticket["name"]
     found = propose.pull_from(branch)
@@ -1106,6 +1189,10 @@ def publish(ticket):
         number = propose.submit(branch, ticket["title"], REVIEWED / "body.md", paths, replace=True, tested=shown)
         if number is None:
             raise SystemExit("The reviewed patch changes nothing here.")
+        if propose.on_github() and os.environ.get("WATCH_MERGE") == "true":
+            why = persons(ticket, results, post.answer((REVIEWED / "review.json").read_text()), paths, head(".", "HEAD~1"))
+            report(f"A person merges it: {why}." if why else "It merges by itself once every check passes.")
+            output(merge="" if why else head("."))
     report(f"Pull request #{number}: {ticket['title']}.")
     output(pull=number)
 
@@ -1156,8 +1243,8 @@ def record():
 
 def main():
     command, *names = sys.argv[1:]
-    if command in ("scan", "record") and not names:
-        return {"scan": scan, "record": record}[command]()
+    if command in ("scan", "merge", "record") and not names:
+        return {"scan": scan, "merge": merge, "record": record}[command]()
     if len(names) != 1 or not NAME.fullmatch(names[0]):
         raise SystemExit(__doc__)
     ticket = json.loads((SCAN / (names[0] + ".json")).read_text())

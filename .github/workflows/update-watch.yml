@@ -66,7 +66,7 @@ on:
         description: Reads the repository on GitHub, or a mirror sync's mirrors
         required: false
       WATCH_WRITE_TOKEN:
-        description: Pushes the branch and opens the pull request (the environment automation's secret)
+        description: Pushes the branch, opens the pull request and may merge it (the environment automation's secret)
         required: false
     outputs:
       triage:
@@ -260,6 +260,7 @@ jobs:
     outputs:
       ticket: ${{ matrix.ticket }}
       pull: ${{ steps.pr.outputs.pull }}
+      merge: ${{ steps.pr.outputs.merge }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false, token: "${{ vars.REPOSITORY_HOST_URL == 'https://github.com' && secrets.WATCH_READ_TOKEN || github.token }}"}
@@ -283,6 +284,8 @@ jobs:
         id: pr
         env:
           RUN_URL: ${{ vars.BROKKR_ORIGIN }}/#/${{ vars.WATCH_ORG }}/run/${{ github.repository }}/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+          WATCH_MERGE: ${{ vars.WATCH_MERGE }}
+          WATCH_QUIET: ${{ vars.WATCH_QUIET }}
           MIRROR_GIT: ${{ vars.MIRROR_GIT }}
           WATCH_READ_TOKEN: ${{ secrets.WATCH_READ_TOKEN }}
           PUSH_TOKEN: ${{ secrets.WATCH_WRITE_TOKEN }}
@@ -292,6 +295,26 @@ jobs:
         with:
           command: publish
           target: ${{ matrix.ticket }}
+  merge:
+    # A pull request of versions alone, where nothing failed and nothing was
+    # raised, merged once GitHub's own checks of it pass (watch.py persons and
+    # merge), where the variable WATCH_MERGE says so. It runs none of the
+    # repository's code, and checks none out.
+    needs: publish
+    if: needs.publish.outputs.merge != ''
+    environment: automation
+    runs-on: ${{ vars.WATCH_POOL }}
+    timeout-minutes: 330
+    steps:
+      - name: Merge once every check passed
+        env:
+          PULL: ${{ needs.publish.outputs.pull }}
+          COMMIT: ${{ needs.publish.outputs.merge }}
+          PUSH_TOKEN: ${{ secrets.WATCH_WRITE_TOKEN }}
+          WATCH_QUIET: ${{ vars.WATCH_QUIET }}
+        uses: PIPELINES/rust/.github/actions/watch@0000000000000000000000000000000000000000 # this pipeline's actions
+        with:
+          command: merge
   outcome:
     # What the scan and the publisher found, as the run's dependency-check
     # artifact.

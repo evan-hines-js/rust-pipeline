@@ -75,6 +75,39 @@ def open_pull(branch, base, title, body):
         raise
 
 
+def stands(number, commit):
+    """Whether pull request `number` on GitHub is open and still at `commit`."""
+    found = call("GET", f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/pulls/{number}", token="PUSH_TOKEN")
+    return found["state"] == "open" and found["head"]["sha"] == commit
+
+
+def checked(commit):
+    """GitHub's checks and statuses of `commit` together: running, failed or
+    passed. An app that ran nothing leaves an empty suite queued for good; the
+    empty one of GitHub's own workflows is one about to start."""
+    at = f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/commits/{commit}"
+    suites = [s for s in call("GET", at + "/check-suites?per_page=100", token="PUSH_TOKEN")["check_suites"]
+              if s["latest_check_runs_count"] or s["app"]["slug"] == "github-actions"]
+    statuses = call("GET", at + "/status", token="PUSH_TOKEN")
+    said = statuses["state"] if statuses["total_count"] else "success"
+    if said in ("failure", "error") or any(s["status"] == "completed" and s["conclusion"] not in ("success", "neutral", "skipped")
+                                           for s in suites):
+        return "failed"
+    return "passed" if said == "success" and all(s["status"] == "completed" for s in suites) else "running"
+
+
+def merge(number, commit):
+    """Whether GitHub merged pull request `number` at `commit`, as one commit;
+    not where the pull request may not be merged, or is no longer at it."""
+    url = f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}/pulls/{number}/merge"
+    try:
+        return call("PUT", url, {"sha": commit, "merge_method": "squash"}, "PUSH_TOKEN")["merged"]
+    except error.HTTPError as refused:
+        if refused.code in (405, 409):
+            return False
+        raise
+
+
 def pull_page(number):
     """Where a person reads pull request `number`."""
     repository = os.environ["GITHUB_REPOSITORY"]

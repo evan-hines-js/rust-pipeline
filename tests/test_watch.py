@@ -15,7 +15,7 @@ import unittest
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -1795,7 +1795,7 @@ RUN curl https://archive.test/tor-0.4.9.tar.gz
         self.assertIn("      status: ${{ steps.scan.outputs.status }}\n", found["scan"])
         self.assertIn("      pulls: ${{ steps.scan.outputs.pulls }}\n", found["scan"])
         self.assertIn("      pull: ${{ steps.pr.outputs.pull }}\n", found["publish"])
-        self.assertEqual(sorted(found), ["outcome", "patch", "publish", "review", "scan", "verify"])
+        self.assertEqual(sorted(found), ["merge", "outcome", "patch", "publish", "review", "scan", "verify"])
         # Every application's run whose scan ran leaves its outcome as the
         # dependency-check artifact.
         self.assertEqual(re.search(r"^    if: (.*)$", found["outcome"], re.M)[1],
@@ -1948,6 +1948,154 @@ RUN curl https://archive.test/tor-0.4.9.tar.gz
         self.assertEqual(parse_qs(urlsplit(listed).query), {"state": ["open"], "head": ["SHOP:updates/payments"],
                                                              "per_page": ["100"]})
         self.assertEqual(self.outputs(), {"pull": "7"})
+
+    def test_an_update_of_versions_alone_that_raised_nothing_merges_by_itself(self):
+        """Every other one is a person's, and says why."""
+        ticket = {"kind": "app", "sha": "a" * 40}
+        results, clean = {"failing": []}, {"summary": "Fine.", "comments": []}
+        locks = ["Cargo.lock", "fuzz/Cargo.toml", "rust-toolchain.toml", "web/package-lock.json", "requirements-dev.txt"]
+        self.assertIsNone(self.watch.persons(ticket, results, clean, locks, "a" * 40))
+        for given, why in (
+                (({**ticket, "kind": "mirror"}, results, clean, locks, "a" * 40), "a mirror's patch"),
+                ((ticket, {"failing": ["old::kill"]}, clean, locks, "a" * 40), "tests fail in the sandbox"),
+                ((ticket, results, {**clean, "comments": [{"body": "x"}]}, locks, "a" * 40), "the reviewer raised something"),
+                ((ticket, results, {"summary": "Fine."}, locks, "a" * 40), "the reviewer raised something"),
+                ((ticket, results, clean, [*locks, "src/lib.rs"], "a" * 40), "more than versions changed: `src/lib.rs`"),
+                ((ticket, results, clean, [*locks, "Dockerfile"], "a" * 40), "more than versions changed: `Dockerfile`"),
+                ((ticket, results, clean, ["runtime/openshell"], "a" * 40), "more than versions changed: `runtime/openshell`"),
+                ((ticket, results, clean, locks, "b" * 40), "the default branch moved")):
+            with self.subTest(why=why):
+                self.assertIn(why, self.watch.persons(*given))
+
+    def test_nothing_is_published_or_merged_in_the_quiet_hours_of_a_workday(self):
+        from datetime import datetime, timezone
+        at = lambda *when: datetime(*when, tzinfo=timezone.utc)
+        with patch.dict(os.environ, WATCH_QUIET="09:30-16:00 Europe/Oslo"):
+            # An hour ahead of UTC in winter, two in summer; the last but one is a Saturday.
+            for when, quiet in ((at(2026, 1, 14, 8, 29), False), (at(2026, 1, 14, 8, 30), True), (at(2026, 1, 14, 14, 59), True),
+                                (at(2026, 1, 14, 15, 0), False), (at(2026, 7, 1, 7, 30), True), (at(2026, 7, 1, 7, 29), False),
+                                (at(2026, 1, 17, 12, 0), False), (at(2026, 1, 16, 12, 0), True)):
+                self.assertEqual(self.watch.quiet(when), quiet, when)
+            with patch.object(self.watch, "quiet", return_value=True), patch.object(self.watch.propose, "submit") as pushed, \
+                    self.assertRaisesRegex(SystemExit, "quiet hours"):
+                self.watch.publish({"name": "payments", "kind": "app"})
+            pushed.assert_not_called()
+        with patch.dict(os.environ, WATCH_QUIET=""):
+            self.assertFalse(self.watch.quiet(at(2026, 1, 14, 12, 0)))
+        with patch.dict(os.environ, WATCH_QUIET="nights"), self.assertRaises(ValueError):
+            self.watch.quiet()
+
+    def test_the_publisher_hands_on_the_very_commit_it_proposed(self):
+        (self.repo / "tested/verification.json").write_text(json.dumps(self.proposal()))
+        (self.repo / "reviewed/review.json").write_text('{"summary": "Fine.", "comments": []}')
+        base = self.watch.head(self.repo)
+        ticket = {"name": "payments", "kind": "app", "title": "Update", "fingerprint": "0123456789abcdef", "sha": base}
+
+        def submit(*args, **kwargs):
+            for _ in range(commits):
+                git(self.repo, "commit", "-q", "--allow-empty", "-m", "Update")
+            return 7
+        before, env = os.getcwd(), dict(self.env, REPOSITORY_HOST_URL="https://github.com", RUN_URL="u", GITHUB_WORKFLOW="w")
+        os.chdir(self.repo)
+        try:
+            # Two commits: the default branch moved, and the update is on what it is now.
+            for says, paths, commits, merges in (("true", ["Cargo.lock"], 1, True), ("true", ["Cargo.lock", "a.rs"], 1, False),
+                                                 ("true", ["Cargo.lock"], 2, False), ("", ["Cargo.lock"], 1, False)):
+                (self.root / "outputs").write_text("")
+                git(self.repo, "reset", "-q", "--soft", base)
+                with self.subTest(says=says, paths=paths, commits=commits), \
+                        patch.dict(os.environ, env, WATCH_MERGE=says, GITHUB_OUTPUT=str(self.root / "outputs")), \
+                        patch.object(self.watch.propose, "pull_from", return_value=None), patch.object(self.watch, "candidate"), \
+                        patch.object(self.watch, "apply_here", return_value=paths), patch.object(self.watch.propose, "submit", side_effect=submit):
+                    self.watch.publish(ticket)
+                    self.assertEqual(f"merge={self.watch.head('.')}\n" in (self.root / "outputs").read_text(), merges)
+        finally:
+            os.chdir(before)
+
+    def merging(self, *answers, moved=False, state="open", quiet=(), refused=None):
+        """The merge of pull request 7 as GitHub's checks go through `answers`,
+        each the check suites and the statuses at one look; what was sent, and
+        what the run says."""
+        looks, sent, waited = list(answers), [], []
+        suite = lambda app, status, conclusion, runs=1: {"app": {"slug": app}, "status": status, "conclusion": conclusion, "latest_check_runs_count": runs}
+        base = "https://api.github.com/repos/SHOP/payments/"
+
+        def github(method, url, body=None, token=None):
+            self.assertEqual(token, "PUSH_TOKEN")
+            path = url[len(base):].split("?")[0]
+            if method == "PUT":
+                sent.append((path, body))
+                if refused:
+                    raise HTTPError(url, refused, "refused", {}, io.BytesIO(b"{}"))
+                return {"merged": True}
+            if path == "pulls/7":
+                return {"state": state, "head": {"sha": "c" * 40 if moved else "a" * 40}}
+            if path.endswith("/check-suites"):
+                now = looks[0]
+                if isinstance(now, Exception):
+                    looks.pop(0)
+                    raise now
+                return {"check_suites": [suite("vercel", "queued", None, 0), *(suite(*s) for s in now[0])]}
+            self.assertEqual(path, "commits/" + "a" * 40 + "/status")
+            now = looks.pop(0) if len(looks) > 1 else looks[0]
+            return {"state": now[1], "total_count": 0 if now[1] == "none" else 1}
+        clock = iter(range(0, 10 ** 7, 60))
+        hours = iter(quiet)
+        (self.root / "summary").write_text("")
+        with patch.dict(os.environ, self.env, PULL="7", COMMIT="a" * 40, PUSH_TOKEN="p", REPOSITORY_HOST_URL="https://github.com",
+                        GITHUB_STEP_SUMMARY=str(self.root / "summary")), \
+                patch.object(self.watch.propose, "call", side_effect=github), patch.object(self.watch.time, "sleep", side_effect=waited.append), \
+                patch.object(self.watch.time, "monotonic", side_effect=lambda: next(clock)), \
+                patch.object(self.watch, "quiet", side_effect=lambda: next(hours, False)):
+            self.watch.merge()
+        return sent, (self.root / "summary").read_text()
+
+    def test_a_pull_request_merges_once_every_check_of_its_commit_passed(self):
+        actions = lambda status, conclusion=None: [("github-actions", status, conclusion)]
+        done = [("pulls/7/merge", {"sha": "a" * 40, "merge_method": "squash"})]
+        for looks in ([(actions("queued"), "success"), (actions("in_progress"), "success"), (actions("completed", "success"), "success")],
+                      [([], "success")], [([("other", "completed", "neutral")], "none")],
+                      [(actions("completed", "success"), "pending"), (actions("completed", "success"), "success")],
+                      [HTTPError("u", 502, "bad", {}, None), URLError("reset"), (actions("completed", "success"), "success")]):
+            with self.subTest(looks=looks):
+                sent, says = self.merging(*looks)
+                self.assertEqual(sent, done)
+                self.assertIn("Merged pull request #7", says)
+
+    def test_a_pull_request_is_left_for_a_person_where_anything_is_not_as_tested(self):
+        passed = ([("github-actions", "completed", "success")], "success")
+        for given, why in (({"answers": [([("github-actions", "completed", "failure")], "success")]}, "a check did not pass"),
+                           ({"answers": [([("github-actions", "completed", "cancelled")], "success")]}, "a check did not pass"),
+                           ({"answers": [([], "failure")]}, "a check did not pass"),
+                           ({"answers": [([("github-actions", "queued", None)], "success")]}, "still run"),
+                           ({"answers": [([("github-actions", "queued", None, 0)], "success")]}, "still run"),
+                           ({"answers": [([], "pending")]}, "still run"),
+                           ({"answers": [passed], "moved": True}, "changed since"),
+                           ({"answers": [passed], "state": "closed"}, "changed since"),
+                           ({"answers": [passed], "quiet": [True]}, "quiet hours")):
+            with self.subTest(why=why):
+                sent, says = self.merging(*given.pop("answers"), **given)
+                self.assertEqual(sent, [])
+                self.assertIn(why, says)
+        sent, says = self.merging(passed, refused=405)
+        self.assertIn("GitHub refused", says)
+        with self.assertRaises(HTTPError):
+            self.merging(HTTPError("u", 403, "forbidden", {}, None))
+
+    def test_a_check_has_time_to_appear_before_a_pull_request_merges(self):
+        """A commit just pushed has none yet, which is no pass."""
+        late = [([], "success")] * 5 + [([("github-actions", "completed", "failure")], "success")]
+        self.assertEqual(self.merging(*late)[0], [])
+
+    def test_only_the_job_that_publishes_or_merges_holds_the_writing_token(self):
+        found = jobs()
+        holders = {name for name, text in found.items() if "secrets.WATCH_WRITE_TOKEN" in text}
+        self.assertEqual(holders, {"publish", "merge"})
+        self.assertIn("if: needs.publish.outputs.merge != ''", found["merge"])
+        for name in holders:
+            self.assertIn("environment: automation", found[name])
+            self.assertIn("WATCH_QUIET: ${{ vars.WATCH_QUIET }}", found[name])
+        self.assertNotIn("checkout@", found["merge"])
 
     def test_the_publisher_stops_at_any_other_refusal(self):
         (self.repo / "tested/verification.json").write_text(json.dumps(self.proposal()))

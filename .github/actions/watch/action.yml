@@ -5,10 +5,10 @@ description: >
   caller's env.
 inputs:
   command:
-    description: scan, patch, verify, review, publish or record
+    description: scan, patch, verify, review, publish, merge or record
     required: true
   target:
-    description: The scanned target it works on; scan and record take none
+    description: The scanned target it works on; scan, merge and record take none
     default: ""
 outputs:
   status:
@@ -26,6 +26,9 @@ outputs:
   pull:
     description: The pull request's number (publish)
     value: ${{ steps.watch.outputs.pull }}
+  merge:
+    description: The commit to merge once its checks pass, where the pull request may merge by itself (publish)
+    value: ${{ steps.watch.outputs.merge }}
   report:
     description: Whether the scan left an outcome to keep (record)
     value: ${{ steps.watch.outputs.report }}

@@ -158,6 +158,8 @@ Set these for the repository:
 | `REPOSITORY_HOST_URL` | variable | Your Bitbucket's Git address, or `https://github.com` |
 | `BITBUCKET_PUBLIC` | variable | Your Bitbucket's address in a browser. Not needed for GitHub |
 | `AI_BASE_URL`, `AI_MODEL` | variables | Your AI provider's OpenAI-compatible endpoint, and the model |
+| `WATCH_MERGE` | variable | `true` to let simple updates merge by themselves, on GitHub. See below |
+| `WATCH_QUIET` | variable | Workday hours in which nothing is pushed, proposed or merged, such as `09:00-17:00 Europe/Oslo` |
 | `AI_API_KEY` | secret | The provider's key |
 | `WATCH_READ_TOKEN` | secret | For GitHub or a mirror sync: a token that can read the repositories |
 
@@ -170,6 +172,19 @@ Then create the environment `automation`, limited to the default branch, with th
 | `verify` | Yes, in a sandbox | Nothing |
 | `review` | No | The AI provider's key |
 | `publish` | No | The token that pushes |
+| `merge` | No | The token that pushes |
+
+### Updates that merge by themselves
+
+With `WATCH_MERGE` set to `true`, a pull request on GitHub is merged without you when all of this is true:
+
+- Only versions changed: manifests, lock files and the Rust toolchain. No code, `Dockerfile` or submodule.
+- No test failed in the sandbox, not even one that fails without the update too.
+- The AI review had no comment.
+- Your default branch didn't move while the update was tested.
+- Every check GitHub ran on the pull request passed.
+
+Anything else waits for you, and the run says why. It merges only the commit it tested, so if you push to the pull request, it's yours to merge. If you have no checks on GitHub, the tests in the sandbox are the only ones.
 
 In the sandbox pool's policy, allow each package tool to reach its registry, and `opencode` to reach your AI provider. Every run leaves the artifact `dependency-check`, with what it found.
 
