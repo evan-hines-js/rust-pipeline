@@ -159,6 +159,8 @@ Set these for the repository:
 
 Then create the environment `automation`, limited to the default branch, with the secret `WATCH_WRITE_TOKEN`: a token that can push a branch and open a pull request, and on GitHub or Gitea write commit statuses, so the pull request shows the tests it passed.
 
+On Gitea and Bitbucket, make that token with another account than the one Brokkr is connected with. Brokkr starts no workflow for a pull request its own account made, so your own checks wouldn't run.
+
 | Job | Runs the project's code | Holds |
 | --- | --- | --- |
 | `scan` | No | The token that reads |
