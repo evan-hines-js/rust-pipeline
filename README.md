@@ -137,7 +137,7 @@ It is run as `scripts/update-vendor.py CRATE=VERSION...`, with the published cra
 Every `Dockerfile` and `Containerfile` in the repository is read:
 
 - **Base images** move to the newest tag of the same form: `golang:1.26.9-bookworm` to `golang:1.27.5-bookworm`. They never go past what the publisher calls `latest`, so you don't get a preview. A pinned digest is refreshed too.
-- **Tools** from a GitHub release or a `git clone --branch` move to the newest tag. If you pin a checksum or a commit, it moves too, but only when your current one matches the current download.
+- **Tools** from a GitHub release or a `git clone --branch` move to the newest tag, once it is three days old. If you pin a checksum or a commit, it moves too, but only when your current one matches the current download.
 
 For a download from anywhere else, name the Git repository that tags its releases:
 

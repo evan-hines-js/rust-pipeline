@@ -1195,6 +1195,7 @@ COPY --from=registry.test/team/tool:v1.2 /t /t
             letter = downloads.get(url)
             return letter and {64: letter * 64, 128: letter * 128}
         with patch.object(eco, "asked", side_effect=answer), patch.object(self.watch.ecosystems, "tags", side_effect=repositories.__getitem__), \
+                patch.object(self.watch.ecosystems, "dated", side_effect=lambda repository, tag: said.get("dates", {}).get(tag, datetime(2026, 1, 1, tzinfo=timezone.utc))), \
                 patch.object(eco, "hashes", side_effect=hashes), patch.object(eco, "stable", return_value="trixie"):
             yield asked
 
@@ -1267,6 +1268,28 @@ RUN curl https://archive.test/tor-0.4.9.tar.gz
                      "Not moved: private.test/hidden: its releases are not public", "**Everything is current**"):
             self.assertIn(said, summary)
         self.assertNotIn("inputs", summary)
+
+    def test_a_tool_in_a_dockerfile_waits_until_its_tag_is_three_days_old(self):
+        self.addCleanup(self.watch.DOCKERFILE.releases.cache_clear)
+        now, gvisor, eco = datetime(2026, 1, 10, tzinfo=timezone.utc), "https://github.com/google/gvisor", self.watch.DOCKERFILE
+        for day, newest, waits in (("06", "20261214.0", None), ("07", "20261214.0", None), ("08", None, "20261214.0")):
+            with self.subTest(day=day), patch.object(self.watch.ecosystems, "clock", return_value=now), \
+                    self.images(dates={"release-20261214.0": now.replace(day=int(day))}):
+                self.assertEqual(eco.newest(gvisor, "20261130.0"), newest)
+                self.assertEqual(eco.waits(gvisor, "20261130.0"), waits)
+                # An image's registry says no date: it does not wait.
+                self.assertEqual((eco.newest("ubuntu", "22.04"), eco.waits("ubuntu", "22.04")), ("26.04", None))
+
+    def test_a_tags_date_is_its_own_or_its_commits(self):
+        eco, repository = self.watch.ecosystems, self.root / "tool"
+        repository.mkdir()
+        git(repository, "init", "-q")
+        with patch.dict(os.environ, GIT_COMMITTER_DATE="2026-01-02T00:00:00Z", GIT_AUTHOR_DATE="2025-01-01T00:00:00Z"):
+            git(repository, "commit", "-q", "--allow-empty", "-m", "x")
+            git(repository, "tag", "--no-sign", "v1")
+        with patch.dict(os.environ, GIT_COMMITTER_DATE="2026-01-05T00:00:00Z"):
+            git(repository, "tag", "--no-sign", "-a", "-m", "x", "v2")
+        self.assertEqual([eco.dated(str(repository), tag).day for tag in ("v1", "v2")], [2, 5])
 
     def test_a_dockerfile_alone_or_a_mirrors_is_not_watched(self):
         self.project({"Dockerfile": "FROM ubuntu:22.04\n"})

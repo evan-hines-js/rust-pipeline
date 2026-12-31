@@ -27,6 +27,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
@@ -101,6 +102,18 @@ def tags(repository):
         if tag.endswith("^{}") or tag not in found:
             found[tag.replace("^{}", "")] = commit
     return found
+
+
+@cache
+def dated(repository, tag):
+    """When a tag of a Git repository was made: its own date, or that of the
+    commit it names where it has none."""
+    ref = "refs/tags/" + tag
+    with tempfile.TemporaryDirectory() as tmp:
+        git = lambda *args: subprocess.run(["git", "-C", tmp, *args], check=True, capture_output=True, text=True).stdout  # noqa: E731
+        git("init", "-q", "--bare")
+        git("fetch", "-q", "--depth=1", "--filter=tree:0", "--no-tags", repository, f"{ref}:{ref}")
+        return datetime.fromtimestamp(int(git("for-each-ref", "--format=%(creatordate:unix)", ref)), timezone.utc)
 
 
 def junit(reports):
@@ -1249,7 +1262,8 @@ class Dockerfile(Ecosystem):
     - A tool, by the tag of the Git repository it comes from: a download of a
       GitHub release, a `git clone --branch`, or, for a download from anywhere
       else, the repository named above it in a comment, `# releases: https://...`.
-      It moves to the newest tag of the same form. A checksum of the download
+      It moves to the newest tag of the same form, once it is out long enough
+      by the tag's date. A checksum of the download
       moves with it only where the present one is proven the present download's,
       and a pinned commit where it is the present tag's.
 
@@ -1456,6 +1470,17 @@ class Dockerfile(Ecosystem):
             what = following and following[0]
         return found
 
+    def published(self, package, version):
+        """When a tool's tag was made. A registry does not say it of an image's."""
+        tag = package.startswith("https://") and next(
+            (t for t in self.releases(package) or [] if re.fullmatch(r"\D*" + re.escape(version), t)), None)
+        return dated(package, tag) if tag else None
+
+    def waits(self, package, installed):
+        tag = installed.partition("@")[0]
+        newest = tag and self.ahead(package, tag, True, young=True)
+        return newest if newest != (tag and self.ahead(package, tag, True)) else None
+
     def digest(self, image, tag):
         answer = self.asked(image, "manifests/" + tag)
         return answer and answer[0].get("Docker-Content-Digest")
@@ -1466,9 +1491,10 @@ class Dockerfile(Ecosystem):
         """The name of Debian's present release."""
         return re.search(rb"^Codename: (\w+)$", fetched(Dockerfile.DEBIAN), re.M)[1].decode()
 
-    def ahead(self, package, tag, free):
+    def ahead(self, package, tag, free, young=False):
         """The newest tag of the same form as `tag`, itself where there is none
-        newer. The same form: the same words around as many numbers."""
+        newer: one that is out long enough, unless `young`. The same form: the
+        same words around as many numbers."""
         listed = self.releases(package)
         if listed is None:
             self.note(f"{package}: its releases are not public")
@@ -1492,8 +1518,9 @@ class Dockerfile(Ecosystem):
             # A publisher's `latest` is behind its previews and its shorter-lived releases.
             called = next((n for n in found[:20] if lead + n in listed and self.digest(package, lead + n) == latest), None)
             found = [n for n in found if not called or numbers(n) <= numbers(called)]
-        best = next((n for n in found if not free or self.free(package, n)), number)
-        return tag.replace(number, best) if numbers(best) > numbers(number) else tag
+        best = next((n for n in found if numbers(n) > numbers(number) and (not free or self.free(package, n))
+                     and (young or self.settled(package, lead + n + rest))), number)
+        return tag.replace(number, best)
 
     def newest(self, package, installed, compatible=False, free=True):
         tag, digest = installed.partition("@")[::2]
