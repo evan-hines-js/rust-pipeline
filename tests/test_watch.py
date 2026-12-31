@@ -298,6 +298,11 @@ class RepositoryHost(unittest.TestCase):
                     shown = [subprocess.run(["git", "-C", str(host), "show", f"updates/app:{name}"], check=True,
                                             capture_output=True, text=True).stdout for name in ("Cargo.lock", "ci.yml")]
                     self.assertEqual(shown, ["updated\n", "new\n"])
+                    self.assertFalse(propose.taken_over("updates/app", "fixture"))
+                    git(host, "checkout", "-q", "updates/app")
+                    git(host, "commit", "-q", "--allow-empty", "-m", "a person's fix")
+                    git(host, "checkout", "-q", "trunk")
+                    self.assertTrue(propose.taken_over("updates/app", "fixture"))
                     git(job, "checkout", "-q", "trunk")
                     git(job, "reset", "-q", "--hard", "HEAD~1")
                     (job / "ci.yml").write_text("another\n")
@@ -539,9 +544,19 @@ class Watch(unittest.TestCase):
         self.assertEqual(again["status"], "proposed")
 
         subprocess.run(["rm", "-rf", str(self.repo / "scan")], check=True)
-        with self.registries(opened={"number": 7, "body": "Update plan `0123456789abcdef`."}):
+        with self.registries(opened={"number": 7, "body": "Update plan `0123456789abcdef`."}), \
+                patch.object(self.watch.propose, "taken_over", return_value=False):
             self.watch.scan()
         self.assertEqual(json.loads(self.outputs()["tickets"]), ["payments"], "a new plan replaces the open one")
+
+        subprocess.run(["rm", "-rf", str(self.repo / "scan")], check=True)
+        with self.registries(opened={"number": 7, "body": "Update plan `0123456789abcdef`."}), \
+                patch.object(self.watch.propose, "taken_over", return_value=True) as looked:
+            self.watch.scan()
+        looked.assert_called_once_with("updates/payments", "checkout-fixture")
+        theirs = self.outputs()
+        self.assertEqual((json.loads(theirs["tickets"]), json.loads(theirs["pulls"]), theirs["status"]),
+                         ([], {"payments": 7}, "proposed"), "a branch someone committed to is theirs")
 
     def test_failed_checks_become_repairs_but_a_credential_stops_the_watch(self):
         self.env["FINDINGS"] = json.dumps({
@@ -1927,11 +1942,16 @@ RUN curl https://archive.test/tor-0.4.9.tar.gz
         try:
             with patch.dict(os.environ, env), patch("urllib.request.urlopen", side_effect=brokkr), \
                     patch.object(propose, "git", return_value="pom.xml"), \
+                    patch.object(propose, "taken_over", return_value=False), \
                     patch.object(self.watch, "candidate"), \
                     patch.object(self.watch, "apply_here", return_value=["pom.xml"]):
                 with patch.object(propose, "pull_from", return_value=None):
                     self.watch.publish(ticket)
                 self.watch.publish(ticket)
+                # Someone committed to its branch since: nothing is pushed or edited.
+                with patch.object(propose, "taken_over", return_value=True), patch.object(propose, "submit") as pushed:
+                    self.watch.publish(ticket)
+                pushed.assert_not_called()
                 with patch.object(propose, "pull_from", return_value={"number": 7, "body": "plan `0123456789abcdef`"}):
                     self.watch.publish(ticket)
                 self.assertEqual(len(posts), 2)

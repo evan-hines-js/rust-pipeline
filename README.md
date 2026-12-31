@@ -77,7 +77,7 @@ Once a day, the update watch compares your dependencies with [OSV](https://osv.d
 
 Every lockfile in the repository is covered. Scripts make the changes. Your AI provider is asked only when your tests then fail, or a new version needs your code or its features changed, and it reviews the result. When there is nothing to update, no AI runs.
 
-Each pull request has passed your own tests. A test that fails in the sandbox without the update too is named in the pull request, and neither blocks it nor is changed. Any other failure, and none is opened. While one is open for the same updates, it is left alone.
+Each pull request has passed your own tests. A test that fails in the sandbox without the update too is named in the pull request, and neither blocks it nor is changed. Any other failure, and none is opened. While one is open for the same updates, it is left alone. Newer updates replace what it holds, unless you have committed to its branch: then it is yours, and they wait until you merge or close it.
 
 ```yaml
 name: Update watch

@@ -33,7 +33,9 @@ release yet is named in `held`, {"below": the release, "why": the reason}: it
 takes the newest one below, and every scan and pull request says so.
 
 A target has one branch. A pull request open from it with the same plan is
-left alone; a new plan replaces its branch, title and description. Every
+left alone; a new plan replaces its branch, title and description, unless
+someone has committed to that branch: then it is theirs to finish, and the next
+plan waits until it is merged or closed. Every
 pull request carries a passing test run; without one, none is opened.
 
 Only the scan and the publisher hold a repository token, and they run no
@@ -427,15 +429,17 @@ def unsupported(repo):
     return text
 
 
+def own_token():
+    """What the scan reads this repository with: its own checkout token, or on
+    GitHub a read token. github.token is the job's token for Brokkr's API,
+    which Bitbucket refuses, and grants nothing on GitHub."""
+    return os.environ["WATCH_READ_TOKEN"] if propose.on_github() else post.checkout_token(os.environ)
+
+
 def read_token():
-    """What the scan reads the repository host with: a mirror sync's read
-    token, for the mirrors it watches, or an application's own checkout token,
-    for itself, which on GitHub is a read token too. github.token is the job's
-    token for Brokkr's API, which Bitbucket refuses, and grants nothing on
-    GitHub."""
-    if KIND == "app" and not propose.on_github():
-        return post.checkout_token(os.environ)
-    return os.environ["WATCH_READ_TOKEN"]
+    """What the scan reads its targets with: a mirror sync's read token, for
+    the mirrors it watches, or an application's own, for itself."""
+    return own_token() if KIND == "app" else os.environ["WATCH_READ_TOKEN"]
 
 
 def scan():
@@ -535,6 +539,9 @@ def scan():
             pulls[name] = opened["number"]
         if opened and f"`{ticket['fingerprint']}`" in (opened.get("body") or ""):
             reason, statuses[name] = f"open pull request #{opened['number']} proposes this plan", "proposed"
+        elif opened and propose.taken_over("updates/" + name, own_token()):
+            reason = f"waiting for pull request #{opened['number']}, which someone has committed to, to be merged or closed"
+            statuses[name] = "proposed"
         elif kind == "mirror" and not current_queue(repo, name, target["spec"], sha):
             reason, statuses[name] = "waiting for the current queue to sync", "needs_review"
         else:
@@ -1200,6 +1207,9 @@ def publish(ticket):
     found = propose.pull_from(branch)
     if found and f"`{ticket['fingerprint']}`" in (found.get("body") or ""):
         number = found["number"]
+    elif found and propose.taken_over(branch, os.environ["PUSH_TOKEN"]):
+        output(pull=found["number"])
+        return report(f"Pull request #{found['number']} is left as it is: someone committed to it while this update was made.")
     else:
         # The publisher accepts data from the sandbox, never executes it:
         # the patch is checked against the scan's snapshot before it is staged.

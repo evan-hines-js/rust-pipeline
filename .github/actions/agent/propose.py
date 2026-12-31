@@ -19,6 +19,7 @@ from urllib import error, request
 from urllib.parse import urlencode
 
 GITHUB = "https://github.com"
+IDENTITY = ("Update proposals", "proposals@noreply.invalid")
 
 
 def pulls_url():
@@ -126,11 +127,30 @@ def git_header(token):
 
 
 def git(*args, env=None):
-    done = subprocess.run(["git", "-c", "user.name=Update proposals", "-c", "user.email=proposals@noreply.invalid",
-                           *args], env=env, capture_output=True, text=True)
+    name, email = IDENTITY
+    done = subprocess.run(["git", "-c", f"user.name={name}", "-c", f"user.email={email}", *args],
+                          env=env, capture_output=True, text=True)
     if done.returncode:
         raise SystemExit(f"git {args[0]} failed: {(done.stderr or done.stdout).strip()}")
     return done.stdout
+
+
+def host_env(token):
+    """Git's environment with `token` for the repository host. The job's
+    checkout credential is left out; this one, in the environment rather than
+    git's arguments, is the only one sent."""
+    at = f"http.{os.environ['REPOSITORY_HOST_URL'].removesuffix('/scm')}/.extraheader"
+    return {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG_")},
+            "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": at, "GIT_CONFIG_VALUE_0": "",
+            "GIT_CONFIG_KEY_1": at, "GIT_CONFIG_VALUE_1": git_header(token)}
+
+
+def taken_over(branch, token):
+    """Whether the newest commit of `branch` at the repository host, read with
+    `token`, is not a proposal's own: someone works on it, and it is theirs."""
+    url = f"{os.environ['REPOSITORY_HOST_URL']}/{os.environ['GITHUB_REPOSITORY']}"
+    git("fetch", "-q", "--no-tags", url, f"refs/heads/{branch}", env=host_env(token))
+    return git("log", "-1", "--format=%ce", "FETCH_HEAD").strip() != IDENTITY[1]
 
 
 def submit(branch, title, summary, paths, replace=False, tested=None):
@@ -144,8 +164,6 @@ def submit(branch, title, summary, paths, replace=False, tested=None):
     event = json.load(open(os.environ["GITHUB_EVENT_PATH"]))
     repository = os.environ["GITHUB_REPOSITORY"]
     server = os.environ["REPOSITORY_HOST_URL"]
-    origin = server.removesuffix("/scm")
-    token = os.environ["PUSH_TOKEN"]
     base = (event.get("repository") or {}).get("default_branch") or "main"
     git("add", "-A", "--", *paths)
     if not git("diff", "--cached", "--name-only", "--", *paths).strip():
@@ -153,13 +171,7 @@ def submit(branch, title, summary, paths, replace=False, tested=None):
         return
     git("commit", "-q", "--only", "-m", title, "--", *paths)
     change = git("rev-parse", "HEAD").strip()
-    # The job's checkout credential is left out; this token, in git's
-    # environment rather than its arguments, is the only one sent.
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG_")}
-    env.update({"GIT_CONFIG_COUNT": "2",
-                "GIT_CONFIG_KEY_0": f"http.{origin}/.extraheader", "GIT_CONFIG_VALUE_0": "",
-                "GIT_CONFIG_KEY_1": f"http.{origin}/.extraheader",
-                "GIT_CONFIG_VALUE_1": git_header(token)})
+    env = host_env(os.environ["PUSH_TOKEN"])
     url, ref = f"{server}/{repository}", f"refs/heads/{branch}"
     # Onto the default branch as it is now, which may have moved since this
     # job's commit: GitHub refuses a branch with older workflow files than its.
